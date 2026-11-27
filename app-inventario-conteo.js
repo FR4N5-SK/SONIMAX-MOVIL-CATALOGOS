@@ -43,6 +43,106 @@
   let currentActiveTab = 'pending'; // 'pending' | 'ready' | 'valery' | 'sent'
   let cachedSessions = [];
 
+  // Control de sincronización fuera de línea y protección contra sobreescritura
+  let lastLocalMutationTime = 0;
+  let cloudSyncTimer = null;
+  let isCloudSyncInProgress = false;
+  let hasPendingCloudSync = false;
+
+  // Helper de timeout para llamadas a la red (evita bloqueos si la señal WiFi es lenta o cae en depósitos)
+  function withTimeout(promise, ms = 6000) {
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Network timeout')), ms))
+    ]);
+  }
+
+  // Fusiona listas locales y de la nube protegiendo las ediciones locales más recientes por timestamp
+  function mergeItemsByRecency(localList, cloudList) {
+    if (!Array.isArray(localList)) localList = [];
+    if (!Array.isArray(cloudList)) cloudList = [];
+    const map = new Map();
+
+    cloudList.forEach(it => {
+      if (it && it.codigo) {
+        map.set((it.codigo || '').trim().toUpperCase(), it);
+      }
+    });
+
+    localList.forEach(it => {
+      if (it && it.codigo) {
+        const c = (it.codigo || '').trim().toUpperCase();
+        if (!map.has(c)) {
+          map.set(c, it);
+        } else {
+          const cloudIt = map.get(c);
+          const localTime = new Date(it.timestamp || it.updated_at || 0).getTime();
+          const cloudTime = new Date(cloudIt.timestamp || cloudIt.updated_at || 0).getTime();
+          if (!cloudIt.timestamp || localTime >= cloudTime) {
+            map.set(c, it); // Conserva la edición local si es más reciente o igual
+          }
+        }
+      }
+    });
+
+    return Array.from(map.values());
+  }
+
+  // Fusiona histórico de pedidos enviados por folio y código
+  function mergeSentItems(localList, cloudList) {
+    if (!Array.isArray(localList)) localList = [];
+    if (!Array.isArray(cloudList)) cloudList = [];
+    const map = new Map();
+
+    cloudList.forEach(it => {
+      if (it && it.codigo) {
+        const k = (it.codigo || '').trim().toUpperCase() + '_' + (it.folio || '');
+        map.set(k, it);
+      }
+    });
+
+    localList.forEach(it => {
+      if (it && it.codigo) {
+        const k = (it.codigo || '').trim().toUpperCase() + '_' + (it.folio || '');
+        if (!map.has(k)) {
+          map.set(k, it);
+        } else {
+          const cloudIt = map.get(k);
+          const localTime = new Date(it.timestamp || it.fechaEnvio || 0).getTime();
+          const cloudTime = new Date(cloudIt.timestamp || cloudIt.fechaEnvio || 0).getTime();
+          if (localTime >= cloudTime) map.set(k, it);
+        }
+      }
+    });
+
+    return Array.from(map.values());
+  }
+
+  // Programa sincronización asíncrona hacia Supabase (agrupa múltiples conteos y no traba la app)
+  function scheduleCloudSync(delayMs = 800) {
+    lastLocalMutationTime = Date.now();
+    hasPendingCloudSync = true;
+    if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
+
+    cloudSyncTimer = setTimeout(async () => {
+      if (isCloudSyncInProgress) return;
+      isCloudSyncInProgress = true;
+      hasPendingCloudSync = false;
+      try {
+        await withTimeout(saveInventoryFilterConfig({
+          readyProducts: currentFilterConfig.readyProducts,
+          valeryProducts: currentFilterConfig.valeryProducts,
+          sentProducts: currentFilterConfig.sentProducts
+        }), 7000);
+      } catch (err) {
+        console.warn('[INV-SYNC] Sincronización en segundo plano pospuesta (red inestable):', err.message || err);
+        hasPendingCloudSync = true;
+      } finally {
+        isCloudSyncInProgress = false;
+      }
+    }, delayMs);
+  }
+
   // Helper robusto para obtener fecha local en formato YYYY-MM-DD sin desajuste UTC
   function getLocalDateStr(d) {
     const dt = d ? (typeof d === 'string' ? new Date(d) : d) : new Date();
@@ -152,39 +252,61 @@
               updated = true;
             }
             if (data.filter_settings && typeof data.filter_settings === 'object') {
-              currentFilterConfig = { ...currentFilterConfig, ...data.filter_settings };
+              const { valeryProducts: cValery, readyProducts: cReady, sentProducts: cSent, ...generalSettings } = data.filter_settings;
+              currentFilterConfig = { ...currentFilterConfig, ...generalSettings };
 
-              // Sincronizar listas globales de Valery en el almacenamiento local de este dispositivo
-              if (data.filter_settings.valeryProducts && typeof data.filter_settings.valeryProducts === 'object') {
-                currentFilterConfig.valeryProducts = data.filter_settings.valeryProducts;
-                for (const [dep, vList] of Object.entries(data.filter_settings.valeryProducts)) {
-                  if (Array.isArray(vList)) {
+              // Sincronizar listas globales de Valery de forma inteligente por fecha/timestamp (nunca sobreescribe cambios locales no enviados)
+              if (cValery && typeof cValery === 'object') {
+                if (!currentFilterConfig.valeryProducts) currentFilterConfig.valeryProducts = {};
+                for (const [dep, cloudVList] of Object.entries(cValery)) {
+                  if (Array.isArray(cloudVList)) {
+                    let localV = [];
                     try {
-                      localStorage.setItem(getStorageValeryKey(dep), JSON.stringify(vList));
+                      const raw = localStorage.getItem(getStorageValeryKey(dep));
+                      localV = raw ? JSON.parse(raw) : [];
+                    } catch (e) {}
+                    const mergedV = mergeItemsByRecency(localV, cloudVList);
+                    currentFilterConfig.valeryProducts[dep] = mergedV;
+                    try {
+                      localStorage.setItem(getStorageValeryKey(dep), JSON.stringify(mergedV));
                     } catch (e) {}
                   }
                 }
               }
 
-              // Sincronizar listas globales de Listos en el almacenamiento local de este dispositivo
-              if (data.filter_settings.readyProducts && typeof data.filter_settings.readyProducts === 'object') {
-                currentFilterConfig.readyProducts = data.filter_settings.readyProducts;
-                for (const [dep, rList] of Object.entries(data.filter_settings.readyProducts)) {
-                  if (Array.isArray(rList)) {
+              // Sincronizar listas globales de Listos de forma inteligente por fecha/timestamp (nunca sobreescribe cambios locales no enviados)
+              if (cReady && typeof cReady === 'object') {
+                if (!currentFilterConfig.readyProducts) currentFilterConfig.readyProducts = {};
+                for (const [dep, cloudRList] of Object.entries(cReady)) {
+                  if (Array.isArray(cloudRList)) {
+                    let localR = [];
                     try {
-                      localStorage.setItem(getStorageReadyKey(dep), JSON.stringify(rList));
+                      const raw = localStorage.getItem(getStorageReadyKey(dep));
+                      localR = raw ? JSON.parse(raw) : [];
+                    } catch (e) {}
+                    const mergedR = mergeItemsByRecency(localR, cloudRList);
+                    currentFilterConfig.readyProducts[dep] = mergedR;
+                    try {
+                      localStorage.setItem(getStorageReadyKey(dep), JSON.stringify(mergedR));
                     } catch (e) {}
                   }
                 }
               }
 
-              // Sincronizar listas globales de Ya Enviados en el almacenamiento local de este dispositivo
-              if (data.filter_settings.sentProducts && typeof data.filter_settings.sentProducts === 'object') {
-                currentFilterConfig.sentProducts = data.filter_settings.sentProducts;
-                for (const [dep, sList] of Object.entries(data.filter_settings.sentProducts)) {
-                  if (Array.isArray(sList)) {
+              // Sincronizar listas globales de Ya Enviados de forma acumulativa (nunca borra envíos locales)
+              if (cSent && typeof cSent === 'object') {
+                if (!currentFilterConfig.sentProducts) currentFilterConfig.sentProducts = {};
+                for (const [dep, cloudSList] of Object.entries(cSent)) {
+                  if (Array.isArray(cloudSList)) {
+                    let localS = [];
                     try {
-                      localStorage.setItem(getStorageSentKey(dep), JSON.stringify(sList));
+                      const raw = localStorage.getItem(getStorageSentKey(dep));
+                      localS = raw ? JSON.parse(raw) : [];
+                    } catch (e) {}
+                    const mergedS = mergeSentItems(localS, cloudSList);
+                    currentFilterConfig.sentProducts[dep] = mergedS;
+                    try {
+                      localStorage.setItem(getStorageSentKey(dep), JSON.stringify(mergedS));
                     } catch (e) {}
                   }
                 }
@@ -333,35 +455,20 @@
    */
   function getSentProductsForDeposit(deposito) {
     const cleanDep = (deposito || 'unassigned').trim().toUpperCase();
-    let list = [];
+    let localList = [];
     try {
       const key = getStorageSentKey(cleanDep);
       const data = localStorage.getItem(key);
-      list = data ? JSON.parse(data) : [];
+      localList = data ? JSON.parse(data) : [];
     } catch (e) {
-      list = [];
+      localList = [];
     }
-    // Fusionar con datos globales de la nube
-    if (currentFilterConfig && currentFilterConfig.sentProducts && currentFilterConfig.sentProducts[cleanDep]) {
-      const cloudList = currentFilterConfig.sentProducts[cleanDep];
-      if (Array.isArray(cloudList) && cloudList.length > 0) {
-        const map = new Map();
-        cloudList.forEach(it => {
-          if (it && it.codigo) {
-            const k = (it.codigo || '') + '_' + (it.folio || '');
-            map.set(k, it);
-          }
-        });
-        list.forEach(it => {
-          if (it && it.codigo) {
-            const k = (it.codigo || '') + '_' + (it.folio || '');
-            if (!map.has(k)) map.set(k, it);
-          }
-        });
-        list = Array.from(map.values());
-      }
-    }
-    return list;
+    const cloudList = (currentFilterConfig && currentFilterConfig.sentProducts && currentFilterConfig.sentProducts[cleanDep]) || [];
+    const merged = mergeSentItems(localList, cloudList);
+
+    if (!currentFilterConfig.sentProducts) currentFilterConfig.sentProducts = {};
+    currentFilterConfig.sentProducts[cleanDep] = merged;
+    return merged;
   }
 
   /**
@@ -370,19 +477,19 @@
    */
   async function saveSentProductsForDeposit(deposito, newItems, syncCloud = true) {
     const cleanDep = (deposito || 'unassigned').trim().toUpperCase();
-    // Acumular: leer existentes y mezclar
+    lastLocalMutationTime = Date.now();
     const existing = getSentProductsForDeposit(cleanDep);
     const map = new Map();
     existing.forEach(it => {
       if (it && it.codigo) {
-        const k = (it.codigo || '') + '_' + (it.folio || '');
+        const k = (it.codigo || '').trim().toUpperCase() + '_' + (it.folio || '');
         map.set(k, it);
       }
     });
     newItems.forEach(it => {
       if (it && it.codigo) {
-        const k = (it.codigo || '') + '_' + (it.folio || '');
-        map.set(k, it); // sobreescribe si mismo folio+codigo (actualización)
+        const k = (it.codigo || '').trim().toUpperCase() + '_' + (it.folio || '');
+        map.set(k, it);
       }
     });
     const merged = Array.from(map.values());
@@ -395,63 +502,44 @@
     currentFilterConfig.sentProducts[cleanDep] = merged;
 
     if (syncCloud) {
-      try {
-        await saveInventoryFilterConfig({ sentProducts: currentFilterConfig.sentProducts });
-      } catch (e) {
-        console.warn('[INV-SENT] Error sincronizando enviados:', e);
-      }
+      scheduleCloudSync(400);
     }
   }
 
-  /**
-   * Obtiene la lista de productos en modo "Pasar Cantidad Valery" para un depósito
-   */
   /**
    * Obtiene la lista de productos en modo "Pasar Cantidad Valery" para un depósito
    * Sincronizado globalmente entre dispositivos
    */
   function getValeryProductsForDeposit(deposito) {
     const cleanDep = (deposito || 'unassigned').trim().toUpperCase();
-    let list = [];
+    let localList = [];
     try {
       const key = getStorageValeryKey(cleanDep);
       const data = localStorage.getItem(key);
-      list = data ? JSON.parse(data) : [];
+      localList = data ? JSON.parse(data) : [];
     } catch (e) {
-      list = [];
+      localList = [];
     }
 
-    // Sincronizar y fusionar con datos globales de la nube en memoria
-    if (currentFilterConfig && currentFilterConfig.valeryProducts && currentFilterConfig.valeryProducts[cleanDep]) {
-      const cloudList = currentFilterConfig.valeryProducts[cleanDep];
-      if (Array.isArray(cloudList) && cloudList.length > 0) {
-        const map = new Map();
-        cloudList.forEach(it => {
-          if (it && it.codigo) map.set(it.codigo.trim().toUpperCase(), it);
-        });
-        list.forEach(it => {
-          if (it && it.codigo) {
-            const c = it.codigo.trim().toUpperCase();
-            if (!map.has(c)) map.set(c, it);
-          }
-        });
-        list = Array.from(map.values());
-      }
-    }
+    const cloudList = (currentFilterConfig && currentFilterConfig.valeryProducts && currentFilterConfig.valeryProducts[cleanDep]) || [];
+    const merged = mergeItemsByRecency(localList, cloudList);
 
-    return list;
+    if (!currentFilterConfig.valeryProducts) currentFilterConfig.valeryProducts = {};
+    currentFilterConfig.valeryProducts[cleanDep] = merged;
+    return merged;
   }
 
   /**
-   * Guarda la lista de productos valery para un depósito tanto local como en la nube global
+   * Guarda la lista de productos valery para un depósito tanto local como en la nube global (0ms lag)
    */
   async function saveValeryProductsForDeposit(deposito, list, syncCloud = true) {
     const cleanDep = (deposito || 'unassigned').trim().toUpperCase();
+    lastLocalMutationTime = Date.now();
     try {
       const key = getStorageValeryKey(cleanDep);
       localStorage.setItem(key, JSON.stringify(list));
     } catch (e) {
-      console.error('[INV-VALERY] Error guardando productos valery:', e);
+      console.error('[INV-VALERY] Error guardando productos valery local:', e);
     }
 
     if (!currentFilterConfig.valeryProducts) currentFilterConfig.valeryProducts = {};
@@ -460,30 +548,9 @@
     if (window.renderDepartments) window.renderDepartments();
     updateInventoryHeaderCounters();
 
-    // Sincronizar en la nube global (Supabase) para que aparezca en TODOS los dispositivos
+    // Sincronizar en la nube global en segundo plano sin congelar la interfaz
     if (syncCloud) {
-      try {
-        const clients = getActiveSupabaseClients();
-        for (const client of clients) {
-          try {
-            const { data } = await client
-              .from('inventory_config')
-              .select('filter_settings')
-              .eq('id', 1)
-              .maybeSingle();
-            if (data && data.filter_settings && data.filter_settings.valeryProducts) {
-              currentFilterConfig.valeryProducts = {
-                ...data.filter_settings.valeryProducts,
-                [cleanDep]: list
-              };
-            }
-            break;
-          } catch (rErr) {}
-        }
-        await saveInventoryFilterConfig({ valeryProducts: currentFilterConfig.valeryProducts });
-      } catch (e) {
-        console.warn('[INV-VALERY] Aviso sincronizando valery a Supabase:', e);
-      }
+      scheduleCloudSync(600);
     }
   }
 
@@ -493,46 +560,34 @@
    */
   function getReadyProductsForDeposit(deposito) {
     const cleanDep = (deposito || 'unassigned').trim().toUpperCase();
-    let list = [];
+    let localList = [];
     try {
       const key = getStorageReadyKey(cleanDep);
       const data = localStorage.getItem(key);
-      list = data ? JSON.parse(data) : [];
+      localList = data ? JSON.parse(data) : [];
     } catch (e) {
-      list = [];
+      localList = [];
     }
 
-    // Sincronizar y fusionar con datos globales de la nube en memoria
-    if (currentFilterConfig && currentFilterConfig.readyProducts && currentFilterConfig.readyProducts[cleanDep]) {
-      const cloudList = currentFilterConfig.readyProducts[cleanDep];
-      if (Array.isArray(cloudList) && cloudList.length > 0) {
-        const map = new Map();
-        cloudList.forEach(it => {
-          if (it && it.codigo) map.set(it.codigo.trim().toUpperCase(), it);
-        });
-        list.forEach(it => {
-          if (it && it.codigo) {
-            const c = it.codigo.trim().toUpperCase();
-            if (!map.has(c)) map.set(c, it);
-          }
-        });
-        list = Array.from(map.values());
-      }
-    }
+    const cloudList = (currentFilterConfig && currentFilterConfig.readyProducts && currentFilterConfig.readyProducts[cleanDep]) || [];
+    const merged = mergeItemsByRecency(localList, cloudList);
 
-    return list;
+    if (!currentFilterConfig.readyProducts) currentFilterConfig.readyProducts = {};
+    currentFilterConfig.readyProducts[cleanDep] = merged;
+    return merged;
   }
 
   /**
-   * Guarda la lista de productos listos para un depósito tanto local como en la nube global
+   * Guarda la lista de productos listos para un depósito tanto local como en la nube global (0ms lag)
    */
   async function saveReadyProductsForDeposit(deposito, list, syncCloud = true) {
     const cleanDep = (deposito || 'unassigned').trim().toUpperCase();
+    lastLocalMutationTime = Date.now();
     try {
       const key = getStorageReadyKey(cleanDep);
       localStorage.setItem(key, JSON.stringify(list));
     } catch (e) {
-      console.error('[INV-READY] Error guardando productos listos:', e);
+      console.error('[INV-READY] Error guardando productos listos local:', e);
     }
 
     if (!currentFilterConfig.readyProducts) currentFilterConfig.readyProducts = {};
@@ -541,30 +596,9 @@
     if (window.renderDepartments) window.renderDepartments();
     updateInventoryHeaderCounters();
 
-    // Sincronizar en la nube global (Supabase) para que aparezca en TODOS los dispositivos
+    // Sincronizar en la nube global en segundo plano sin congelar la interfaz
     if (syncCloud) {
-      try {
-        const clients = getActiveSupabaseClients();
-        for (const client of clients) {
-          try {
-            const { data } = await client
-              .from('inventory_config')
-              .select('filter_settings')
-              .eq('id', 1)
-              .maybeSingle();
-            if (data && data.filter_settings && data.filter_settings.readyProducts) {
-              currentFilterConfig.readyProducts = {
-                ...data.filter_settings.readyProducts,
-                [cleanDep]: list
-              };
-            }
-            break;
-          } catch (rErr) {}
-        }
-        await saveInventoryFilterConfig({ readyProducts: currentFilterConfig.readyProducts });
-      } catch (e) {
-        console.warn('[INV-READY] Aviso sincronizando listos a Supabase:', e);
-      }
+      scheduleCloudSync(600);
     }
   }
 
@@ -672,19 +706,20 @@
   }
 
   /**
-   * Agrega o actualiza un producto como "Listo" en el depósito actual
+   * Agrega o actualiza un producto como "Listo" en el depósito actual (0ms lag, optimista offline)
    */
   async function markProductAsReady(productCode, cantidadFisica, deposito) {
     const cleanCode = (productCode || '').trim().toUpperCase();
     const qty = parseInt(cantidadFisica) || 0;
     const currentDep = (deposito || getCurrentDeposit()).trim().toUpperCase();
+    lastLocalMutationTime = Date.now();
 
     // 1. Si estaba en Valery, retirarlo de allí para evitar duplicados
     let valList = getValeryProductsForDeposit(currentDep);
-    const inValIdx = valList.findIndex(it => it.codigo === cleanCode);
+    const inValIdx = valList.findIndex(it => (it.codigo || '').trim().toUpperCase() === cleanCode);
     if (inValIdx > -1) {
       valList.splice(inValIdx, 1);
-      saveValeryProductsForDeposit(currentDep, valList);
+      saveValeryProductsForDeposit(currentDep, valList, true);
     }
 
     // Buscar datos maestros del producto
@@ -694,8 +729,9 @@
     const descripcion = product ? (product.nombre || product.descripcion || cleanCode) : cleanCode;
 
     const list = getReadyProductsForDeposit(currentDep);
-    const existingIndex = list.findIndex(item => item.codigo === cleanCode);
+    const existingIndex = list.findIndex(item => (item.codigo || '').trim().toUpperCase() === cleanCode);
 
+    const nowIso = new Date().toISOString();
     const readyItem = {
       codigo: cleanCode,
       descripcion: descripcion,
@@ -705,7 +741,8 @@
       diferencia: qty - stockSistema,
       precio_gmayor: precioGMayor,
       subtotal_gmayor: Math.round(qty * precioGMayor * 100) / 100,
-      timestamp: new Date().toISOString(),
+      timestamp: nowIso,
+      updated_at: nowIso,
       hora: new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }),
       modo: 'normal'
     };
@@ -716,9 +753,10 @@
       list.push(readyItem);
     }
 
-    saveReadyProductsForDeposit(currentDep, list);
+    // Guardar inmediatamente en localStorage y memoria
+    saveReadyProductsForDeposit(currentDep, list, true);
 
-    // Actualizar también mapa de inventario en memoria y base de datos
+    // Actualizar también mapa de inventario en memoria
     if (window.inventoryDataMap) {
       const itemData = window.inventoryDataMap.get(cleanCode) || { codigo: cleanCode, deposito: currentDep };
       itemData.cantidad_fisica = qty;
@@ -728,15 +766,15 @@
       window.inventoryDataMap.set(cleanCode, itemData);
     }
 
-    try {
-      if (window.supabaseClient) {
-        await window.supabaseClient
+    // Actualizar base de datos en segundo plano sin congelar la app si no hay señal
+    if (window.supabaseClient) {
+      withTimeout(
+        window.supabaseClient
           .from('inventory_products')
           .update({ cantidad_fisica: qty, deposito: currentDep })
-          .eq('codigo', cleanCode);
-      }
-    } catch (err) {
-      console.warn('[INV-READY] Advertencia actualizando inventory_products:', err);
+          .eq('codigo', cleanCode),
+        4000
+      ).catch(() => {});
     }
 
     // Mostrar aviso flotante interactivo (Toast)
@@ -746,18 +784,19 @@
   }
 
   /**
-   * Agrega o actualiza un producto en el apartado especial "Pasar Cantidad Valery"
+   * Agrega o actualiza un producto en el apartado especial "Pasar Cantidad Valery" (0ms lag, optimista offline)
    */
   async function markProductAsValery(productCode, cantidadFisica, deposito) {
     const cleanCode = (productCode || '').trim().toUpperCase();
     const currentDep = (deposito || getCurrentDeposit()).trim().toUpperCase();
+    lastLocalMutationTime = Date.now();
 
     // 1. Si estaba en la lista de listos normales, retirarlo para evitar duplicados
     let readyList = getReadyProductsForDeposit(currentDep);
-    const inReadyIdx = readyList.findIndex(it => it.codigo === cleanCode);
+    const inReadyIdx = readyList.findIndex(it => (it.codigo || '').trim().toUpperCase() === cleanCode);
     if (inReadyIdx > -1) {
       readyList.splice(inReadyIdx, 1);
-      saveReadyProductsForDeposit(currentDep, readyList);
+      saveReadyProductsForDeposit(currentDep, readyList, true);
     }
 
     // Buscar maestro del producto
@@ -772,8 +811,9 @@
       : stockSistema;
 
     const valeryList = getValeryProductsForDeposit(currentDep);
-    const existingIndex = valeryList.findIndex(item => item.codigo === cleanCode);
+    const existingIndex = valeryList.findIndex(item => (item.codigo || '').trim().toUpperCase() === cleanCode);
 
+    const nowIso = new Date().toISOString();
     const valeryItem = {
       codigo: cleanCode,
       descripcion: descripcion,
@@ -783,7 +823,8 @@
       diferencia: qty - stockSistema,
       precio_gmayor: precioGMayor,
       subtotal_gmayor: Math.round(qty * precioGMayor * 100) / 100,
-      timestamp: new Date().toISOString(),
+      timestamp: nowIso,
+      updated_at: nowIso,
       hora: new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }),
       modo: 'valery'
     };
@@ -794,7 +835,8 @@
       valeryList.push(valeryItem);
     }
 
-    saveValeryProductsForDeposit(currentDep, valeryList);
+    // Guardar inmediatamente en localStorage y memoria
+    saveValeryProductsForDeposit(currentDep, valeryList, true);
 
     // Actualizar mapa en memoria
     if (window.inventoryDataMap) {
@@ -806,19 +848,18 @@
       window.inventoryDataMap.set(cleanCode, itemData);
     }
 
-    // Guardar en Supabase
-    try {
-      if (window.supabaseClient) {
-        await window.supabaseClient
+    // Guardar en Supabase en segundo plano sin congelar
+    if (window.supabaseClient) {
+      withTimeout(
+        window.supabaseClient
           .from('inventory_products')
           .update({
             cantidad_fisica: qty,
             deposito: currentDep
           })
-          .eq('codigo', cleanCode);
-      }
-    } catch (err) {
-      console.warn('[INV-VALERY] Advertencia actualizando inventory_products:', err);
+          .eq('codigo', cleanCode),
+        4000
+      ).catch(() => {});
     }
 
     // Mostrar aviso flotante interactivo
@@ -1129,62 +1170,72 @@
     let cloudSaved = false;
     const clients = getActiveSupabaseClients();
 
-    // Guardar en Supabase en paralelo en los servidores configurados
-    const insertPromises = clients.map(async (client) => {
-      try {
-        const { error } = await client
-          .from('inventory_count_sessions')
-          .insert([supabasePayload]);
+    // 1. Mover todos los items enviados al historial "Ya Enviados" LOCALMENTE de inmediato
+    const sentItems = allItems.map(it => ({ ...it, folio: folio, fechaEnvio: now.toISOString() }));
+    await saveSentProductsForDeposit(currentDep, sentItems, false);
 
-        if (!error) {
-          console.log('[INV-SESSION] ✅ Sesión guardada en Supabase con folio:', folio);
-          return true;
-        } else {
-          console.warn('[INV-SESSION] Aviso insertando sesión en un servidor:', error.message || error);
+    // 2. Limpiar listos y valery de ese depósito tras envío (quedan a salvo en "Ya Enviados")
+    clearReadyProductsForDeposit(currentDep);
+    clearValeryProductsForDeposit(currentDep);
+
+    // 3. Cambiar de inmediato a la pestaña 'sent' y refrescar la pantalla sin depender de la red
+    currentActiveTab = 'sent';
+    renderInventoryViews();
+    if (window.renderDepartments) window.renderDepartments();
+
+    // 4. Guardar en Supabase en paralelo con timeout de 5s (si no hay WiFi, no se queda colgado)
+    try {
+      const insertPromises = clients.map(async (client) => {
+        try {
+          const { error } = await withTimeout(
+            client.from('inventory_count_sessions').insert([supabasePayload]),
+            5000
+          );
+          if (!error) {
+            console.log('[INV-SESSION] ✅ Sesión guardada en Supabase con folio:', folio);
+            return true;
+          } else {
+            console.warn('[INV-SESSION] Aviso insertando sesión:', error.message || error);
+            return false;
+          }
+        } catch (err) {
+          console.warn('[INV-SESSION] Conexión inestable al guardar sesión en nube:', err.message || err);
           return false;
         }
-      } catch (err) {
-        console.warn('[INV-SESSION] Excepción guardando sesión en nube:', err);
-        return false;
-      }
-    });
+      });
 
-    const insertResults = await Promise.allSettled(insertPromises);
-    cloudSaved = insertResults.some(r => r.status === 'fulfilled' && r.value === true);
+      const insertResults = await Promise.allSettled(insertPromises);
+      cloudSaved = insertResults.some(r => r.status === 'fulfilled' && r.value === true);
+    } catch (netErr) {
+      console.warn('[INV-SESSION] Error de red general, pedido resguardado en almacenamiento local:', netErr);
+      cloudSaved = false;
+    }
 
-    // Sincronizar cantidades maestras en inventory_products en segundo plano (no bloquea UI)
+    // 5. Sincronizar listas en la nube en segundo plano (no bloquea al usuario)
+    scheduleCloudSync(300);
+
+    // 6. Sincronizar cantidades maestras en inventory_products en segundo plano
     (async () => {
       for (const client of clients) {
         try {
           const updates = allItems.map(item =>
-            client
-              .from('inventory_products')
-              .update({
-                cantidad_fisica: item.cantidad_fisica,
-                deposito: currentDep
-              })
-              .eq('codigo', item.codigo)
+            withTimeout(
+              client
+                .from('inventory_products')
+                .update({
+                  cantidad_fisica: item.cantidad_fisica,
+                  deposito: currentDep
+                })
+                .eq('codigo', item.codigo),
+              4000
+            )
           );
           await Promise.allSettled(updates);
         } catch (syncErr) {
-          console.warn('[INV-SESSION] Advertencia sincronizando cantidades físicas maestras:', syncErr);
+          console.warn('[INV-SESSION] Advertencia sincronizando cantidades maestras:', syncErr);
         }
       }
     })();
-
-    // Mover todos los items enviados al historial "Ya Enviados" ANTES de limpiar
-    const sentItems = allItems.map(it => ({ ...it, folio: folio, fechaEnvio: now.toISOString() }));
-    await saveSentProductsForDeposit(currentDep, sentItems);
-
-    // Limpiar listos y valery de ese depósito tras envío exitoso (quedan en "Ya Enviados")
-    clearReadyProductsForDeposit(currentDep);
-    clearValeryProductsForDeposit(currentDep);
-    currentActiveTab = 'sent';
-    if (window.filterByDepartment) {
-      window.filterByDepartment(inv_);
-    } else {
-      renderInventoryViews();
-    }
 
     return {
       success: true,
@@ -2656,19 +2707,26 @@
       btn.innerHTML = '<span class="loading-spinner"></span> Registrando pedido...';
 
       const notas = modal.querySelector('#session-notes-input').value;
-      const res = await submitInventorySession(currentDep, notas);
+      try {
+        const res = await submitInventorySession(currentDep, notas);
+        modal.remove();
 
-      modal.remove();
-
-      if (res.success) {
-        showSuccessModal(res.folio, currentDep, totalPiezas, res.sessionData);
-      } else {
-        alert('Error al enviar cantidades: ' + (res.message || ''));
+        if (res && res.success) {
+          showSuccessModal(res.folio, currentDep, totalPiezas, res.sessionData, res.cloudSaved);
+        } else {
+          alert('Aviso al enviar cantidades: ' + (res ? res.message : 'Error desconocido'));
+        }
+      } catch (submitErr) {
+        console.error('[INV-SUBMIT] Error procesando pedido:', submitErr);
+        modal.remove();
+        alert('✅ Pedido guardado localmente en este dispositivo.\nSe sincronizará con la base de datos automáticamente.');
+        currentActiveTab = 'sent';
+        renderInventoryViews();
       }
     });
   }
 
-  function showSuccessModal(folio, deposito, totalPiezas, sessionData) {
+  function showSuccessModal(folio, deposito, totalPiezas, sessionData, cloudSaved = true) {
     const modal = document.createElement('div');
     modal.className = 'fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4';
     modal.innerHTML = `
@@ -2683,6 +2741,16 @@
         <div class="p-3 bg-gray-50 dark:bg-gray-700 rounded-xl font-mono text-xs font-bold text-gray-700 dark:text-gray-300">
           Folio: ${folio}
         </div>
+        ${cloudSaved === false ? `
+          <div class="p-2.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 rounded-xl text-xs text-amber-800 dark:text-amber-200 font-semibold text-left flex items-center space-x-2">
+            <span class="text-lg">📶</span>
+            <span><strong>WiFi inestable en depósito:</strong> El pedido está respaldado con total seguridad en este dispositivo y se subirá a la nube automáticamente cuando vuelva la señal.</span>
+          </div>
+        ` : `
+          <div class="p-2 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-700 rounded-xl text-xs text-emerald-800 dark:text-emerald-200 font-semibold">
+            ☁️ <strong>Sincronizado en la nube:</strong> Ya visible en el panel de auditoría.
+          </div>
+        `}
         <div class="flex flex-col gap-2 pt-2">
           <button id="download-session-excel-btn" class="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl transition-all shadow flex items-center justify-center space-x-2">
             <span>📥</span>
@@ -3427,13 +3495,25 @@
   // ============================================================
   function initMultiDeviceSync() {
     const clients = getActiveSupabaseClients();
-        // Intentar sincronizar pedidos pendientes locales hacia Supabase
-    try {
-      const local = getLocalSessionsBackup();
-      if (local && local.length > 0) {
-        syncLocalSessionsToCloud(local, [], clients).catch(() => {});
-      }
-    } catch (e) {}
+
+    // Auto-recuperar hacia la nube cualquier pedido que solo exista localmente
+    const trySyncOfflineSessions = async () => {
+      try {
+        const local = getLocalSessionsBackup();
+        if (local && local.length > 0) {
+          await syncLocalSessionsToCloud(local, [], clients);
+        }
+      } catch (e) {}
+    };
+
+    trySyncOfflineSessions().catch(() => {});
+
+    // Sincronizar automáticamente en cuanto el dispositivo recupere señal WiFi
+    window.addEventListener('online', () => {
+      console.log('[INV-SYNC] 📶 Señal WiFi detectada. Sincronizando datos pendientes con la nube...');
+      trySyncOfflineSessions().catch(() => {});
+      scheduleCloudSync(300);
+    });
 
     clients.forEach((client, idx) => {
       try {
@@ -3441,8 +3521,10 @@
           client
             .channel(`inventory_sync_realtime_${idx}`)
             .on('postgres_changes', { event: '*', schema: 'public', table: 'inventory_config' }, async (payload) => {
+              // Si el usuario acaba de contar o editar localmente hace menos de 10s, ignorar broadcast para no sobreescribir
+              if (Date.now() - lastLocalMutationTime < 10000) return;
               console.log('[INV-SYNC] ⚡ Cambio en tiempo real detectado desde otro dispositivo:', payload);
-              await loadInventoryFilterConfig();
+              await withTimeout(loadInventoryFilterConfig(), 5000);
               updateInventoryHeaderCounters();
               if (window.currentUserRole === 'inventario') {
                 renderInventoryViews();
@@ -3458,24 +3540,34 @@
       }
     });
 
-    // Polling inteligente cada 6 segundos para garantizar sincronización en redes móviles
+    // Polling inteligente cada 6 segundos con protección de datos locales
     setInterval(async () => {
       if (document.hidden) return; // Ahorrar datos y batería si la pestaña está en segundo plano
       if (window.currentUserRole !== 'inventario' && window.currentUserRole !== 'admin') return;
 
+      // Si el usuario acaba de hacer un conteo o edición en los últimos 10 segundos, NO sobreescribir con datos viejos de nube
+      if (Date.now() - lastLocalMutationTime < 10000) {
+        if (hasPendingCloudSync && !isCloudSyncInProgress) {
+          scheduleCloudSync(100);
+        }
+        return;
+      }
+
       try {
+        trySyncOfflineSessions().catch(() => {});
+
         const prevV = JSON.stringify(currentFilterConfig.valeryProducts || {});
         const prevR = JSON.stringify(currentFilterConfig.readyProducts || {});
         const prevS = JSON.stringify(currentFilterConfig.sentProducts || {});
         
-        await loadInventoryFilterConfig();
+        await withTimeout(loadInventoryFilterConfig(), 5000);
 
         const newV = JSON.stringify(currentFilterConfig.valeryProducts || {});
         const newR = JSON.stringify(currentFilterConfig.readyProducts || {});
         const newS = JSON.stringify(currentFilterConfig.sentProducts || {});
 
         if (prevV !== newV || prevR !== newR || prevS !== newS) {
-          console.log('[INV-SYNC] 🔄 Sincronización en segundo plano: actualización recibida de otro dispositivo');
+          console.log('[INV-SYNC] 🔄 Sincronización en segundo plano: actualización recibida');
           updateInventoryHeaderCounters();
           if (window.currentUserRole === 'inventario') {
             renderInventoryViews();
@@ -3483,7 +3575,7 @@
           }
         }
       } catch (pollErr) {
-        // Silenciar fallos de red esporádicos en móviles
+        // Silenciar fallos de red esporádicos en depósitos con poca señal
       }
     }, 6000);
   }
