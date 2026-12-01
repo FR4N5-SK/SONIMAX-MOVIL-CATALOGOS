@@ -26,6 +26,7 @@
   const STORAGE_CACHE_KEY = 'sonimax_garantias_cache_v1';
   const STORAGE_SESSION_UNLOCKED = 'sonimax_garantias_unlocked_session';
   const STORAGE_DRAFT_KEY = 'sonimax_garantias_form_draft_v1';
+  const STORAGE_FILTERS_KEY = 'sonimax_garantias_filters_v1';
 
   // Claves predeterminadas aceptadas inicialmente (se pueden cambiar por el admin)
   const DEFAULT_PINS = ['1234', 'sonimax2026', 'admin2026'];
@@ -77,24 +78,64 @@
   // ============================================================
   // ESTADO LOCAL DEL MÓDULO
   // ============================================================
+  // Filtros de la lista acumulada (persistidos en localStorage)
+  const currentDate = new Date();
+  const DEFAULT_FILTERS = {
+    filterMonth: 'all',
+    filterYear: String(currentDate.getFullYear()),
+    filterStatus: 'all',
+    filterUser: 'all',
+    searchQuery: '',
+    filterPeriod: 'all',
+    filterCustomDate: '',
+    currentWarrantySection: 'normal'
+  };
+
+  function loadSavedFilters() {
+    try {
+      const raw = localStorage.getItem(STORAGE_FILTERS_KEY);
+      if (!raw) return { ...DEFAULT_FILTERS };
+      const parsed = JSON.parse(raw);
+      return { ...DEFAULT_FILTERS, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+    } catch (e) {
+      return { ...DEFAULT_FILTERS };
+    }
+  }
+
+  function saveFiltersState() {
+    try {
+      localStorage.setItem(STORAGE_FILTERS_KEY, JSON.stringify({
+        filterMonth,
+        filterYear,
+        filterStatus,
+        filterUser,
+        searchQuery,
+        filterPeriod,
+        filterCustomDate,
+        currentWarrantySection
+      }));
+    } catch (e) {
+      console.warn('[GARANTIAS] No se pudieron guardar los filtros:', e);
+    }
+  }
+
+  const savedFilters = loadSavedFilters();
   let currentActiveTab = 'form'; // 'form', 'normal', 'hl', 'config'
-  let currentWarrantySection = 'normal'; // 'normal' (Apartado Garantías Normales) o 'hl' (Apartado Garantías HL)
+  let currentWarrantySection = savedFilters.currentWarrantySection === 'hl' ? 'hl' : 'normal';
   let currentWarrantyItems = []; // [{ id, codigo, nombre, departamento, cantidad, falla, imagen_url, es_hl }]
   let selectedCatalogProduct = null;
   let allGarantias = [];
   let isSessionUnlocked = sessionStorage.getItem(STORAGE_SESSION_UNLOCKED) === 'true';
 
-  // Filtros de la lista acumulada (por defecto 'all' para ver todo lo recibido entre PCs)
-  const currentDate = new Date();
-  let filterMonth = 'all'; // Todos los meses por defecto para ver todos los acumulados
-  let filterYear = String(currentDate.getFullYear()); // ej: "2026"
-  let filterStatus = 'all';
-  let filterUser = 'all';
-  let searchQuery = '';
+  let filterMonth = savedFilters.filterMonth;
+  let filterYear = savedFilters.filterYear;
+  let filterStatus = savedFilters.filterStatus;
+  let filterUser = savedFilters.filterUser;
+  let searchQuery = savedFilters.searchQuery;
 
   // Filtro rápido de período para juntar / confirmar y exportar
-  let filterPeriod = 'all'; // 'all', 'today', 'week', 'month', 'custom_date'
-  let filterCustomDate = ''; // 'YYYY-MM-DD'
+  let filterPeriod = savedFilters.filterPeriod; // 'all', 'today', 'week', 'month', 'custom_date'
+  let filterCustomDate = savedFilters.filterCustomDate; // 'YYYY-MM-DD'
   let selectedTickets = new Set(); // Set de códigos de ticket seleccionados manualmente
 
   // ============================================================
@@ -1265,6 +1306,21 @@
     const tabHistory = document.getElementById('garantias-tab-history');
     const tabConfig = document.getElementById('garantias-tab-config');
 
+    const periodButtons = modal.querySelectorAll('.quick-period-btn');
+    const customDateInput = document.getElementById('garantias-custom-date-filter');
+
+    const syncPeriodButtonsUI = () => {
+      periodButtons.forEach(b => {
+        b.classList.remove('active', 'active-hl');
+        if (filterPeriod !== 'custom_date' && b.dataset.period === filterPeriod) {
+          b.classList.add(currentWarrantySection === 'hl' ? 'active-hl' : 'active');
+        }
+      });
+      if (customDateInput) {
+        customDateInput.value = filterPeriod === 'custom_date' ? (filterCustomDate || '') : '';
+      }
+    };
+
     const switchTab = (tab) => {
       [tabFormBtn, tabHistoryBtn, tabHlBtn, tabConfigBtn].forEach(b => {
         b?.classList.remove('active');
@@ -1279,18 +1335,22 @@
       } else if (tab === 'normal' || tab === 'history') {
         currentActiveTab = 'normal';
         currentWarrantySection = 'normal';
+        saveFiltersState();
         tabHistoryBtn?.classList.add('active');
         tabHistory?.classList.remove('hidden');
         selectedTickets.clear();
         updateSelectionBar();
+        syncPeriodButtonsUI();
         fetchGarantiasFromDatabase().then(() => renderHistoryList());
       } else if (tab === 'hl') {
         currentActiveTab = 'hl';
         currentWarrantySection = 'hl';
+        saveFiltersState();
         tabHlBtn?.classList.add('active-hl');
         tabHistory?.classList.remove('hidden');
         selectedTickets.clear();
         updateSelectionBar();
+        syncPeriodButtonsUI();
         fetchGarantiasFromDatabase().then(() => renderHistoryList());
       } else if (tab === 'config') {
         currentActiveTab = 'config';
@@ -1307,38 +1367,32 @@
     tabConfigBtn.onclick = () => switchTab('config');
 
     // Botones de filtro rápido de período (Hoy, Semana, Mes, Todo)
-    const periodButtons = modal.querySelectorAll('.quick-period-btn');
+    syncPeriodButtonsUI();
     periodButtons.forEach(btn => {
       btn.onclick = () => {
-        periodButtons.forEach(b => {
-          b.classList.remove('active');
-          b.classList.remove('active-hl');
-        });
-        if (currentWarrantySection === 'hl') {
-          btn.classList.add('active-hl');
-        } else {
-          btn.classList.add('active');
-        }
-
         filterPeriod = btn.dataset.period || 'all';
-        const customDateInput = document.getElementById('garantias-custom-date-filter');
-        if (filterPeriod !== 'custom_date' && customDateInput) {
-          customDateInput.value = '';
+        if (filterPeriod !== 'custom_date') {
+          filterCustomDate = '';
         }
+        syncPeriodButtonsUI();
+        saveFiltersState();
         renderHistoryList();
       };
     });
 
-    const customDateInput = document.getElementById('garantias-custom-date-filter');
     if (customDateInput) {
       customDateInput.onchange = () => {
         if (customDateInput.value) {
           filterPeriod = 'custom_date';
           filterCustomDate = customDateInput.value;
-          periodButtons.forEach(b => {
-            b.classList.remove('active');
-            b.classList.remove('active-hl');
-          });
+          syncPeriodButtonsUI();
+          saveFiltersState();
+          renderHistoryList();
+        } else {
+          filterPeriod = 'all';
+          filterCustomDate = '';
+          syncPeriodButtonsUI();
+          saveFiltersState();
           renderHistoryList();
         }
       };
@@ -1578,17 +1632,7 @@
     const filterUserEl = document.getElementById('garantias-filter-user');
     const searchHistoryEl = document.getElementById('garantias-search-history-input');
 
-    if (filterMonthEl) filterMonthEl.value = filterMonth;
-    if (filterYearEl) filterYearEl.value = filterYear;
-
-    const onFilterChange = () => {
-      filterMonth = filterMonthEl.value;
-      filterYear = filterYearEl.value;
-      filterStatus = filterStatusEl.value;
-      filterUser = filterUserEl.value;
-      searchQuery = searchHistoryEl.value.trim().toLowerCase();
-
-      // Actualizar label de exportar excel
+    const updateExportButtonLabel = () => {
       const label = document.getElementById('garantias-export-label');
       if (label) {
         if (filterMonth === 'all') {
@@ -1598,7 +1642,24 @@
           label.textContent = `Exportar ${MONTH_NAMES[mIndex]} a Excel`;
         }
       }
+    };
 
+    if (filterMonthEl) filterMonthEl.value = filterMonth;
+    if (filterYearEl) filterYearEl.value = filterYear;
+    if (filterStatusEl) filterStatusEl.value = filterStatus;
+    if (filterUserEl) filterUserEl.value = filterUser;
+    if (searchHistoryEl) searchHistoryEl.value = searchQuery;
+    updateExportButtonLabel();
+
+    const onFilterChange = () => {
+      filterMonth = filterMonthEl.value;
+      filterYear = filterYearEl.value;
+      filterStatus = filterStatusEl.value;
+      filterUser = filterUserEl.value;
+      searchQuery = searchHistoryEl.value.trim().toLowerCase();
+
+      updateExportButtonLabel();
+      saveFiltersState();
       renderHistoryList();
     };
 
@@ -1615,6 +1676,9 @@
         filterStatusEl.value = 'all';
         filterUserEl.value = 'all';
         searchHistoryEl.value = '';
+        filterPeriod = 'all';
+        filterCustomDate = '';
+        syncPeriodButtonsUI();
         onFilterChange();
       };
     }
@@ -2387,14 +2451,14 @@
     if (!filterUserEl) return;
 
     const users = [...new Set(allGarantias.map(g => g.user_name).filter(Boolean))];
-    const currentVal = filterUserEl.value;
+    const targetVal = filterUser || filterUserEl.value || 'all';
 
     let html = '<option value="all">Todos los Gestores / Admin</option>';
     users.forEach(u => {
       html += `<option value="${u}">${u}</option>`;
     });
     filterUserEl.innerHTML = html;
-    filterUserEl.value = currentVal;
+    filterUserEl.value = (targetVal === 'all' || users.includes(targetVal)) ? targetVal : 'all';
   }
 
   function updateSelectionBar() {

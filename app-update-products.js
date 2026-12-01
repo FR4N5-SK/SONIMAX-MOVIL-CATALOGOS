@@ -266,12 +266,17 @@
       const normalizeDescKey = (d) => (String(d || '')).trim().toUpperCase();
 
       const parseNumber = (raw) => {
-        if (raw == null) return 0;
+        if (raw == null || raw === '') return 0;
+        if (typeof raw === 'number') return isNaN(raw) ? 0 : raw;
         let s = String(raw).trim();
         s = s.replace(/[^0-9.,-]/g, '');
+        if (!s) return 0;
         if (s.indexOf('.') !== -1 && s.indexOf(',') !== -1) {
           s = s.replace(/\./g, '');
           s = s.replace(/,/g, '.');
+        } else if (/^-?\d{1,3}(,\d{3})+$/.test(s)) {
+          // Formato miles con coma sin decimales (ej. "1,500")
+          s = s.replace(/,/g, '');
         } else {
           s = s.replace(/,/g, '.');
         }
@@ -280,6 +285,24 @@
       };
 
       const parseStock = (raw) => Math.round(parseNumber(raw));
+
+      const getRowValue = (row, candidateKeys) => {
+        for (const k of candidateKeys) {
+          if (Object.prototype.hasOwnProperty.call(row, k) && row[k] !== undefined && row[k] !== null && String(row[k]).trim() !== '') {
+            return row[k];
+          }
+        }
+        const normalizedTargets = candidateKeys.map(k => k.trim().toUpperCase());
+        for (const actualKey of Object.keys(row)) {
+          if (normalizedTargets.includes(actualKey.trim().toUpperCase())) {
+            const val = row[actualKey];
+            if (val !== undefined && val !== null && String(val).trim() !== '') {
+              return val;
+            }
+          }
+        }
+        return undefined;
+      };
 
       const chunkArray = (arr, size) => {
         const res = [];
@@ -311,6 +334,7 @@
           const { data, error: fetchError } = await supabaseClient
             .from('products')
             .select('id, codigo, nombre, descripcion, stock')
+            .order('id', { ascending: true })
             .range(page * pageSize, (page + 1) * pageSize - 1);
 
           if (fetchError) throw new Error('Error obteniendo productos: ' + fetchError.message);
@@ -328,11 +352,16 @@
         console.log(`[UPDATE-PROCESS] Inventario cargado: ${existingProducts.length} productos existentes.`);
 
         const codesMap = new Map(); // codigo -> id
+        const codesListMap = new Map(); // codigo normalizado -> [{ id, codigo }]
         const descMap = new Map(); // descripcion -> id
         const outOfStockIds = new Set(); // IDs de productos anteriormente agotados
         (existingProducts || []).forEach(p => {
           const codeKey = normalizeCode(p.codigo);
-          if (codeKey) codesMap.set(codeKey, p.id);
+          if (codeKey) {
+            if (!codesMap.has(codeKey)) codesMap.set(codeKey, p.id);
+            if (!codesListMap.has(codeKey)) codesListMap.set(codeKey, []);
+            codesListMap.get(codeKey).push({ id: p.id, codigo: p.codigo });
+          }
           const descKey = normalizeDescKey(p.nombre || p.descripcion || '');
           if (descKey && !descMap.has(descKey)) descMap.set(descKey, p.id);
           if ((p.stock || 0) <= 0) outOfStockIds.add(p.id);
@@ -340,25 +369,25 @@
 
         // Mapas locales para agrupar filas del Excel (evitar duplicados en el mismo archivo)
         const codeRowsMap = new Map(); // codigoKey -> record
-        const idUpdateMap = new Map(); // existingId -> record (matched by descripcion)
+        const idUpdateMap = new Map(); // existingId -> record (matched by descripcion o codigo no normalizado)
         const insertRowsMap = new Map(); // descKey -> record (no codigo)
 
         for (let i = 0; i < data.length; i++) {
           const row = data[i];
 
-          const codigoRaw = row['CODIGO'] || row['Código'] || row['codigo'] || '';
+          const codigoRaw = getRowValue(row, ['CODIGO', 'Código', 'codigo']) || '';
           const codigoKey = normalizeCode(codigoRaw);
-          const descripcion = row['DESCRIPCION'] || row['Descripción'] || row['DESCRIPCION '] || '';
+          const descripcion = getRowValue(row, ['DESCRIPCION', 'Descripción', 'DESCRIPCION ']) || '';
           const descKey = normalizeDescKey(descripcion);
 
-          const precioDetal = parseNumber(row['PRECIO DETAL']);
-          const precioMayor = parseNumber(row['PRECIO MAYOR']);
-          const precioGmayor = parseNumber(row['PRECIO GMAYOR']);
+          const precioDetal = parseNumber(getRowValue(row, ['PRECIO DETAL', 'Precio Detal']));
+          const precioMayor = parseNumber(getRowValue(row, ['PRECIO MAYOR', 'Precio Mayor']));
+          const precioGmayor = parseNumber(getRowValue(row, ['PRECIO GMAYOR', 'Precio Gmayor', 'PRECIO GRAN MAYOR']));
 
-          const existenciaRaw = row['EXISTENCIA ACTUAL'] || row['Existencia Actual'] || row['Existencia'] || row['Stock'] || row['stock'] || row['CANTIDAD'] || row['Cantidad'] || row['cantidad'] || row['QTY'] || row['Qty'] || row['qty'];
+          const existenciaRaw = getRowValue(row, ['EXISTENCIA ACTUAL', 'Existencia Actual', 'Existencia', 'EXISTENCIA', 'Stock', 'stock', 'STOCK', 'CANTIDAD', 'Cantidad', 'cantidad', 'QTY', 'Qty', 'qty']);
           const stock = parseStock(existenciaRaw);
 
-          const departamento = row['DEPARTAMENTO'] || row['Departamento'] || row['departamento'] || '';
+          const departamento = getRowValue(row, ['DEPARTAMENTO', 'Departamento', 'departamento']) || '';
 
           // Validaciones básicas
           if (!codigoKey && !descKey) {
@@ -411,8 +440,16 @@
           }
         }
 
-        // Preparar arrays
-        const upsertByCode = Array.from(codeRowsMap.values());
+        // Preparar arrays: si en BD existe con otro formato (minúsculas/espacios) o duplicado, actualizar por ID exacto
+        const upsertByCode = [];
+        for (const [cKey, rec] of codeRowsMap.entries()) {
+          const matches = codesListMap.get(cKey);
+          if (matches && (matches.length > 1 || matches[0].codigo !== cKey)) {
+            matches.forEach(m => idUpdateMap.set(m.id, rec));
+          } else {
+            upsertByCode.push(rec);
+          }
+        }
         const updatesById = Array.from(idUpdateMap.entries()).map(([id, rec]) => ({ id, ...rec }));
         const insertsNoCode = Array.from(insertRowsMap.values());
 
@@ -620,23 +657,43 @@
         // ============================================================
         progressText.textContent = "Verificando productos faltantes...";
         const excelCodes = new Set(Array.from(codeRowsMap.keys()));
-        const dbCodes = new Set(existingProducts.map(p => normalizeCode(p.codigo)));
-        
-        const missingCodes = [...dbCodes].filter(code => !excelCodes.has(code));
+        const excelDescs = new Set(
+          Array.from(idUpdateMap.values()).concat(Array.from(insertRowsMap.values()))
+            .map(r => normalizeDescKey(r.nombre || r.descripcion || ''))
+            .filter(Boolean)
+        );
 
-        if (missingCodes.length > 0) {
-            console.log(`[UPDATE-PROCESS] 📉 Encontrados ${missingCodes.length} productos para marcar como agotados.`);
-            progressText.textContent = `Marcando ${missingCodes.length} productos como agotados...`;
+        const allMissingDbProducts = (existingProducts || []).filter(p => {
+          const codeKey = normalizeCode(p.codigo);
+          if (codeKey) return !excelCodes.has(codeKey);
+          const descKey = normalizeDescKey(p.nombre || p.descripcion || '');
+          return descKey ? !excelDescs.has(descKey) : false;
+        });
 
-            // Marcar en la tabla 'products'
-            const { error: stockError } = await supabaseClient.from('products').update({ stock: 0 }).in('codigo', missingCodes);
-            if (stockError) console.error('[UPDATE-PROCESS] Error al poner stock 0 en products:', stockError);
+        // Solo actualizar en 'products' los que todavía tienen stock > 0 para evitar escrituras innecesarias
+        const missingWithStockIds = allMissingDbProducts
+          .filter(p => (p.stock || 0) > 0)
+          .map(p => p.id)
+          .filter(Boolean);
+        const missingCodes = Array.from(new Set(allMissingDbProducts.map(p => p.codigo).filter(Boolean)));
 
-            // Marcar en la tabla 'inventory_products'
-            const { error: invStockError } = await supabaseClient.from('inventory_products').update({ existencia_actual: 0 }).in('codigo', missingCodes);
-            if (invStockError) console.error('[UPDATE-PROCESS] Error al poner stock 0 en inventory_products:', invStockError);
+        if (missingWithStockIds.length > 0 || missingCodes.length > 0) {
+            console.log(`[UPDATE-PROCESS] 📉 Faltantes en Excel: ${allMissingDbProducts.length} total (${missingWithStockIds.length} con stock > 0 por pasar a agotado).`);
+            progressText.textContent = `Marcando ${missingWithStockIds.length} productos como agotados...`;
 
-            console.log(`[UPDATE-PROCESS] ✅ ${missingCodes.length} productos marcados como agotados en ambas tablas.`);
+            // Marcar en la tabla 'products' por chunks de ID (evita límite de URL y respeta mayúsculas/minúsculas)
+            for (const idChunk of chunkArray(missingWithStockIds, 100)) {
+              const { error: stockError } = await supabaseClient.from('products').update({ stock: 0, estado: 'agotado' }).in('id', idChunk);
+              if (stockError) console.error('[UPDATE-PROCESS] Error al poner stock 0 en products:', stockError);
+            }
+
+            // Marcar en la tabla 'inventory_products' por chunks de código
+            for (const codeChunk of chunkArray(missingCodes, 100)) {
+              const { error: invStockError } = await supabaseClient.from('inventory_products').update({ existencia_actual: 0 }).in('codigo', codeChunk);
+              if (invStockError) console.error('[UPDATE-PROCESS] Error al poner stock 0 en inventory_products:', invStockError);
+            }
+
+            console.log(`[UPDATE-PROCESS] ✅ ${missingWithStockIds.length} productos marcados como agotados en products y ${missingCodes.length} códigos sincronizados en inventory_products.`);
         } else {
             console.log('[UPDATE-PROCESS] ✅ No se encontraron productos faltantes en el Excel. No se marcó nada como agotado.');
         }
@@ -648,10 +705,10 @@
             progressText.textContent = "Sincronizando tabla de inventario...";
             console.log('[UPDATE-PROCESS] Iniciando sincronización con inventory_products...');
 
-            // Preparamos los datos para inventory_products
+            // Preparamos los datos para inventory_products usando TODOS los productos con código del Excel
             // Solo enviamos las columnas del sistema. NO enviamos 'deposito' ni 'cantidad_fisica'
             // para que el upsert las mantenga intactas si ya existen.
-            const inventoryData = upsertByCode.map(p => ({
+            const inventoryData = Array.from(codeRowsMap.values()).map(p => ({
                 codigo: (p.codigo || '').toString().toUpperCase(),
                 descripcion: p.descripcion,
                 precio_detal: p.precio_cliente,
@@ -671,7 +728,29 @@
                         .from('inventory_products')
                         .upsert(chunk, { onConflict: 'codigo' });
                         
-                    if(invError) console.error('[UPDATE-PROCESS] Error sync inventory:', invError);
+                    if (invError) {
+                      console.error('[UPDATE-PROCESS] Error sync inventory:', invError);
+                      // Fallback si falta constraint UNIQUE en inventory_products(codigo)
+                      if (invError.code === '42P10' || /ON CONFLICT/i.test(invError.message || '')) {
+                        for (const item of chunk) {
+                          const { data: updInv, error: updInvErr } = await supabaseClient
+                            .from('inventory_products')
+                            .update({
+                              descripcion: item.descripcion,
+                              precio_detal: item.precio_detal,
+                              precio_mayor: item.precio_mayor,
+                              precio_gmayor: item.precio_gmayor,
+                              existencia_actual: item.existencia_actual,
+                              departamento: item.departamento
+                            })
+                            .ilike('codigo', item.codigo)
+                            .select('codigo');
+                          if (!updInvErr && (!updInv || updInv.length === 0)) {
+                            await supabaseClient.from('inventory_products').insert(item);
+                          }
+                        }
+                      }
+                    }
                     invProcessed += chunk.length;
                 }
                 console.log(`[UPDATE-PROCESS] ✅ ${invProcessed} productos sincronizados con inventario.`);
@@ -707,6 +786,7 @@
               const { data: batch, error: batchErr } = await supabaseClient
                 .from('products')
                 .select('*')
+                .order('id', { ascending: true })
                 .range(p * pSize, (p + 1) * pSize - 1);
 
               if (batchErr) throw batchErr;
