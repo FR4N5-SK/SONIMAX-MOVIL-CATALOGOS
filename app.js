@@ -2150,9 +2150,11 @@ document.getElementById("create-user-form")?.addEventListener("submit", async (e
   const username = document.getElementById("new-user-username").value.trim().toLowerCase()
   const password = document.getElementById("new-user-password").value
   const role = document.getElementById("new-user-role").value
-  // [NUEVO] Leer si el usuario puede ver cantidades de stock
+  // [NUEVO] Leer si el usuario puede ver cantidades de stock (solo lo define el admin; otros roles heredan el rol)
   const canSeeStockCheckbox = document.getElementById("new-user-can-see-stock");
-  const canSeeStock = canSeeStockCheckbox ? canSeeStockCheckbox.checked : true;
+  const canSeeStock = window.currentUserRole === "admin"
+    ? (canSeeStockCheckbox ? canSeeStockCheckbox.checked : true)
+    : null;
 
   showCreateUserMessage("Creando usuario...", "info")
 
@@ -3651,22 +3653,21 @@ function createProductCard(product) {
   const stock = product.stock || 0;
   
   // [MODIFICADO] Lógica de visibilidad de stock
-  // Ahora depende de la configuración global por rol Y del permiso individual del usuario
+  // El permiso individual del usuario (can_see_stock) tiene prioridad cuando está definido (true/false);
+  // si es null/undefined, se usa la configuración global del rol.
   const userRole = window.currentUserRole || 'cliente';
   // Verificar permiso en config global. Si no existe la key, por defecto true salvo inventario y distribuidor.
   const roleCanSeeStock = (stockVisibilityConfig && typeof stockVisibilityConfig[userRole] !== 'undefined') 
                       ? stockVisibilityConfig[userRole] 
                       : (userRole !== 'inventario' && userRole !== 'distribuidor');
-  // [NUEVO] Verificar permiso individual del usuario (can_see_stock). Si el campo no existe, se asume true.
-  const userCanSeeStock = (currentUser && typeof currentUser.can_see_stock !== 'undefined') 
-                      ? currentUser.can_see_stock 
-                      : true;
-  // El usuario ve stock SOLO si ambas condiciones se cumplen (distribuidor/mayorista ve sin cantidad)
-  const canSeeStock = (userRole === 'distribuidor' ? false : roleCanSeeStock) && userCanSeeStock;
+  const hasUserStockOverride = currentUser && typeof currentUser.can_see_stock === 'boolean';
+  const canSeeStock = hasUserStockOverride
+                      ? currentUser.can_see_stock
+                      : (userRole === 'distribuidor' ? false : roleCanSeeStock);
 
   // LOG PARA DEPURACIÓN (Solo visible en consola)
   if (stock > 0 && !canSeeStock) {
-    console.log(`[DEBUG-STOCK] Producto ${product.nombre}: Oculto. roleCanSeeStock=${roleCanSeeStock}, userCanSeeStock=${userCanSeeStock}, role=${userRole}`);
+    console.log(`[DEBUG-STOCK] Producto ${product.nombre}: Oculto. roleCanSeeStock=${roleCanSeeStock}, can_see_stock=${currentUser?.can_see_stock}, role=${userRole}`);
   }
 
   if (stock === 0) {
@@ -6793,10 +6794,19 @@ async function loadAllUsers() {
   if (emptyEl)   emptyEl.classList.add('hidden')
 
   try {
-    const { data, error } = await window.supabaseClient
+    let { data, error } = await window.supabaseClient
       .from('users')
-      .select('id, auth_id, username, name, email, role, created_at')
+      .select('id, auth_id, username, name, email, role, can_see_stock, created_at')
       .order('created_at', { ascending: false })
+
+    if (error && error.message && error.message.includes('can_see_stock')) {
+      const fallbackRes = await window.supabaseClient
+        .from('users')
+        .select('id, auth_id, username, name, email, role, created_at')
+        .order('created_at', { ascending: false })
+      data = fallbackRes.data
+      error = fallbackRes.error
+    }
 
     if (error) throw error
 
@@ -6912,6 +6922,11 @@ function buildUserCard(user, searchTerm) {
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-black text-gray-800 dark:text-white text-sm">${hl(user.name)}</span>
           <span class="px-2 py-0.5 rounded-lg text-xs font-bold ${roleBadge}">${hl(user.role || 'cliente')}</span>
+          ${user.can_see_stock === true
+            ? '<span class="px-2 py-0.5 rounded-lg text-[11px] font-bold bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">👁️ Ve cantidades</span>'
+            : user.can_see_stock === false
+              ? '<span class="px-2 py-0.5 rounded-lg text-[11px] font-bold bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">🙈 Sin cantidades</span>'
+              : ''}
         </div>
         <div class="flex flex-wrap gap-x-4 gap-y-0.5 mt-1">
           <span class="text-xs text-gray-500 dark:text-gray-400">
@@ -6959,6 +6974,27 @@ function openEditUserModal(user) {
   document.getElementById('edit-user-role').value     = user.role     || 'cliente'
   document.getElementById('edit-user-password').value = ''
   document.getElementById('edit-user-subtitle').textContent = `Editando: @${user.username}`
+
+  // Solo el admin puede habilitar o quitar la visibilidad de cantidades por usuario
+  const stockContainer = document.getElementById('edit-can-see-stock-container')
+  const stockCheckbox = document.getElementById('edit-user-can-see-stock')
+  if (stockContainer) {
+    if (window.currentUserRole === 'admin') {
+      stockContainer.classList.remove('hidden')
+    } else {
+      stockContainer.classList.add('hidden')
+    }
+  }
+  if (stockCheckbox) {
+    if (typeof user.can_see_stock === 'boolean') {
+      stockCheckbox.checked = user.can_see_stock
+    } else {
+      const roleVal = user.role || 'cliente'
+      stockCheckbox.checked = (stockVisibilityConfig && typeof stockVisibilityConfig[roleVal] !== 'undefined')
+        ? !!stockVisibilityConfig[roleVal]
+        : (roleVal !== 'distribuidor' && roleVal !== 'inventario')
+    }
+  }
 
   const statusEl = document.getElementById('edit-user-status')
   if (statusEl) { statusEl.classList.add('hidden'); statusEl.textContent = '' }
@@ -7019,12 +7055,27 @@ async function saveUserChanges() {
     // 2. Actualizar datos en la tabla users (servidor principal)
     const updatePayload = { name, username, role }
     if (email) updatePayload.email = email
+    const editCanSeeStockEl = document.getElementById('edit-user-can-see-stock')
+    const hasStockToggle = window.currentUserRole === 'admin' && editCanSeeStockEl
+    if (hasStockToggle) {
+      updatePayload.can_see_stock = editCanSeeStockEl.checked
+    }
 
     let updatedSuccess = false
-    const { error: updateError } = await window.supabaseClient
+    let { error: updateError } = await window.supabaseClient
       .from('users')
       .update(updatePayload)
       .eq('id', userId)
+
+    if (updateError && updateError.message && updateError.message.includes('can_see_stock')) {
+      console.warn('La columna can_see_stock no existe en users. Reintentando sin ese campo...')
+      delete updatePayload.can_see_stock
+      const retryRes = await window.supabaseClient
+        .from('users')
+        .update(updatePayload)
+        .eq('id', userId)
+      updateError = retryRes.error
+    }
 
     if (!updateError) {
       updatedSuccess = true
@@ -7109,10 +7160,19 @@ async function saveUserChanges() {
       showEditUserStatus('✅ Usuario actualizado correctamente.', 'success')
     }
 
-    // 4. Actualizar caché local
+    // 4. Actualizar caché local (y usuario activo si el admin se editó a sí mismo)
     const idx = allUsersCache.findIndex(u => u.id === userId)
     if (idx !== -1) {
-      allUsersCache[idx] = { ...allUsersCache[idx], name, username, role, email: email || allUsersCache[idx].email }
+      const updatedFields = { name, username, role, email: email || allUsersCache[idx].email }
+      if (typeof updatePayload.can_see_stock === 'boolean') {
+        updatedFields.can_see_stock = updatePayload.can_see_stock
+      }
+      allUsersCache[idx] = { ...allUsersCache[idx], ...updatedFields }
+    }
+    if (currentUser && currentUser.id === userId && typeof updatePayload.can_see_stock === 'boolean') {
+      currentUser.can_see_stock = updatePayload.can_see_stock
+      try { localStorage.setItem('sonimax_current_user', JSON.stringify(currentUser)) } catch (_) {}
+      if (typeof renderProducts === 'function') renderProducts()
     }
 
     // 5. Re-renderizar la lista
