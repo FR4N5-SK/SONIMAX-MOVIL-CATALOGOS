@@ -218,15 +218,15 @@
             .maybeSingle();
 
           if (!error && data) {
+            const hasInventoryFilters = typeof data.filter_active !== 'undefined'
+              || (data.filter_settings && typeof data.filter_settings === 'object' && 'active' in data.filter_settings);
             const cloudFilterTs = Number((data.filter_settings && data.filter_settings.filtersUpdatedAt) || 0)
               || (data.updated_at ? new Date(data.updated_at).getTime() : 0);
 
-            // Elegir la configuración de filtros más reciente entre local, Principal y Plan Pro
-            if (!bestCloudData || cloudFilterTs >= bestFilterTs) {
-              if (cloudFilterTs >= bestFilterTs) {
-                bestFilterTs = cloudFilterTs;
-                bestCloudData = data;
-              }
+            // Elegir la configuración de filtros más reciente entre servidores que SÍ tengan columnas de filtros (ej. Supabase Pro)
+            if (hasInventoryFilters && (!bestCloudData || cloudFilterTs >= bestFilterTs)) {
+              bestFilterTs = cloudFilterTs;
+              bestCloudData = data;
             }
 
             if (data.filter_settings && typeof data.filter_settings === 'object') {
@@ -3685,15 +3685,31 @@
   };
 
   // Carga inicial de configuración y activación de sincronización multi-dispositivo
+  const refreshInventoryUIAfterConfigLoad = () => {
+    try {
+      updateInventoryHeaderCounters();
+      if (typeof window.renderDepartments === 'function') {
+        window.renderDepartments();
+      }
+      if (window.currentUserRole === 'inventario' || (window.currentDepartment && String(window.currentDepartment).startsWith('inv_'))) {
+        renderInventoryViews();
+      }
+    } catch (e) {}
+  };
+
   document.addEventListener('DOMContentLoaded', () => {
     loadInventoryFilterConfig().then(() => {
+      refreshInventoryUIAfterConfigLoad();
       initMultiDeviceSync();
     });
   });
 
   if (document.readyState === 'complete' || document.readyState === 'interactive') {
     setTimeout(() => {
-      initMultiDeviceSync();
+      loadInventoryFilterConfig().then(() => {
+        refreshInventoryUIAfterConfigLoad();
+        initMultiDeviceSync();
+      });
     }, 1500);
   }
 
