@@ -21,6 +21,8 @@ ALTER TABLE public.inventory_config ADD COLUMN IF NOT EXISTS filter_max_price DE
 ALTER TABLE public.inventory_config ADD COLUMN IF NOT EXISTS filter_min_stock INTEGER DEFAULT 1;
 ALTER TABLE public.inventory_config ADD COLUMN IF NOT EXISTS filter_max_stock INTEGER DEFAULT NULL;
 ALTER TABLE public.inventory_config ADD COLUMN IF NOT EXISTS filter_min_total_value DECIMAL(12, 2) DEFAULT 0;
+ALTER TABLE public.inventory_config ADD COLUMN IF NOT EXISTS filter_sort_by_price TEXT DEFAULT 'none';
+ALTER TABLE public.inventory_config ADD COLUMN IF NOT EXISTS filter_product_limit INTEGER DEFAULT 0;
 ALTER TABLE public.inventory_config ADD COLUMN IF NOT EXISTS filter_deposits JSONB DEFAULT '["A","B","C","D","E","PLANTA BAJA","PISO VENTA"]'::jsonb;
 ALTER TABLE public.inventory_config ADD COLUMN IF NOT EXISTS filter_settings JSONB DEFAULT '{}'::jsonb;
 ALTER TABLE public.inventory_config ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();

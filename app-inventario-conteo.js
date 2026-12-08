@@ -203,8 +203,12 @@
         }
       }
 
-      // 2. Intentar cargar desde Supabase (probar clientes principal y secundario)
+      // 2. Intentar cargar desde TODOS los servidores Supabase (Principal + Plan Pro) y elegir la versión más reciente
       const clients = getActiveSupabaseClients();
+      let bestFilterTs = Number(currentFilterConfig.filtersUpdatedAt || 0);
+      let bestCloudData = null;
+      let anyUpdated = false;
+
       for (const client of clients) {
         try {
           const { data, error } = await client
@@ -214,48 +218,21 @@
             .maybeSingle();
 
           if (!error && data) {
-            let updated = false;
-            if (typeof data.filter_active !== 'undefined' && data.filter_active !== null) {
-              currentFilterConfig.active = Boolean(data.filter_active);
-              updated = true;
-            }
-            if (typeof data.filter_min_price !== 'undefined' && data.filter_min_price !== null) {
-              currentFilterConfig.minPrice = parseFloat(data.filter_min_price) || 0;
-              updated = true;
-            }
-            if (typeof data.filter_max_price !== 'undefined' && data.filter_max_price !== null) {
-              currentFilterConfig.maxPrice = data.filter_max_price ? parseFloat(data.filter_max_price) : null;
-              updated = true;
-            }
-            if (typeof data.filter_min_stock !== 'undefined' && data.filter_min_stock !== null) {
-              currentFilterConfig.minStock = parseInt(data.filter_min_stock) || 0;
-              updated = true;
-            }
-            if (typeof data.filter_max_stock !== 'undefined' && data.filter_max_stock !== null) {
-              currentFilterConfig.maxStock = data.filter_max_stock ? parseInt(data.filter_max_stock) : null;
-              updated = true;
-            }
-            if (typeof data.filter_min_total_value !== 'undefined' && data.filter_min_total_value !== null) {
-              currentFilterConfig.minTotalValue = parseFloat(data.filter_min_total_value) || 0;
-              updated = true;
-            }
-            if (data.filter_deposits && Array.isArray(data.filter_deposits)) {
-              currentFilterConfig.deposits = data.filter_deposits;
-              updated = true;
-            }
-            if (typeof data.filter_sort_by_price !== 'undefined' && data.filter_sort_by_price !== null) {
-              currentFilterConfig.sortByPrice = data.filter_sort_by_price;
-              updated = true;
-            }
-            if (typeof data.filter_product_limit !== 'undefined' && data.filter_product_limit !== null) {
-              currentFilterConfig.productLimit = parseInt(data.filter_product_limit) || 0;
-              updated = true;
-            }
-            if (data.filter_settings && typeof data.filter_settings === 'object') {
-              const { valeryProducts: cValery, readyProducts: cReady, sentProducts: cSent, ...generalSettings } = data.filter_settings;
-              currentFilterConfig = { ...currentFilterConfig, ...generalSettings };
+            const cloudFilterTs = Number((data.filter_settings && data.filter_settings.filtersUpdatedAt) || 0)
+              || (data.updated_at ? new Date(data.updated_at).getTime() : 0);
 
-              // Sincronizar listas globales de Valery de forma inteligente por fecha/timestamp (nunca sobreescribe cambios locales no enviados)
+            // Elegir la configuración de filtros más reciente entre local, Principal y Plan Pro
+            if (!bestCloudData || cloudFilterTs >= bestFilterTs) {
+              if (cloudFilterTs >= bestFilterTs) {
+                bestFilterTs = cloudFilterTs;
+                bestCloudData = data;
+              }
+            }
+
+            if (data.filter_settings && typeof data.filter_settings === 'object') {
+              const { valeryProducts: cValery, readyProducts: cReady, sentProducts: cSent } = data.filter_settings;
+
+              // Sincronizar listas globales de Valery de forma inteligente por fecha/timestamp
               if (cValery && typeof cValery === 'object') {
                 if (!currentFilterConfig.valeryProducts) currentFilterConfig.valeryProducts = {};
                 for (const [dep, cloudVList] of Object.entries(cValery)) {
@@ -272,9 +249,10 @@
                     } catch (e) {}
                   }
                 }
+                anyUpdated = true;
               }
 
-              // Sincronizar listas globales de Listos de forma inteligente por fecha/timestamp (nunca sobreescribe cambios locales no enviados)
+              // Sincronizar listas globales de Listos de forma inteligente por fecha/timestamp
               if (cReady && typeof cReady === 'object') {
                 if (!currentFilterConfig.readyProducts) currentFilterConfig.readyProducts = {};
                 for (const [dep, cloudRList] of Object.entries(cReady)) {
@@ -291,9 +269,10 @@
                     } catch (e) {}
                   }
                 }
+                anyUpdated = true;
               }
 
-              // Sincronizar listas globales de Ya Enviados de forma acumulativa (nunca borra envíos locales)
+              // Sincronizar listas globales de Ya Enviados de forma acumulativa
               if (cSent && typeof cSent === 'object') {
                 if (!currentFilterConfig.sentProducts) currentFilterConfig.sentProducts = {};
                 for (const [dep, cloudSList] of Object.entries(cSent)) {
@@ -310,20 +289,60 @@
                     } catch (e) {}
                   }
                 }
+                anyUpdated = true;
               }
-
-              updated = true;
-            }
-
-            if (updated) {
-              localStorage.setItem(STORAGE_FILTER_KEY, JSON.stringify(currentFilterConfig));
-              console.log('[INV-FILTER] ☁️ Configuración cargada desde Supabase:', currentFilterConfig);
-              break; // Cargada exitosamente de un servidor
             }
           }
         } catch (clientErr) {
           console.warn('[INV-FILTER] Aviso probando cliente Supabase:', clientErr);
         }
+      }
+
+      if (bestCloudData) {
+        const localFilterTs = Number(currentFilterConfig.filtersUpdatedAt || 0);
+        const cloudFilterTs = Number((bestCloudData.filter_settings && bestCloudData.filter_settings.filtersUpdatedAt) || 0)
+          || (bestCloudData.updated_at ? new Date(bestCloudData.updated_at).getTime() : 0);
+
+        // Solo sobrescribir los filtros si la nube es igual o más reciente que lo guardado localmente
+        if (localFilterTs === 0 || cloudFilterTs >= localFilterTs) {
+          if (typeof bestCloudData.filter_active !== 'undefined' && bestCloudData.filter_active !== null) {
+            currentFilterConfig.active = Boolean(bestCloudData.filter_active);
+          }
+          if (typeof bestCloudData.filter_min_price !== 'undefined' && bestCloudData.filter_min_price !== null) {
+            currentFilterConfig.minPrice = parseFloat(bestCloudData.filter_min_price) || 0;
+          }
+          if (typeof bestCloudData.filter_max_price !== 'undefined' && bestCloudData.filter_max_price !== null) {
+            currentFilterConfig.maxPrice = bestCloudData.filter_max_price ? parseFloat(bestCloudData.filter_max_price) : null;
+          }
+          if (typeof bestCloudData.filter_min_stock !== 'undefined' && bestCloudData.filter_min_stock !== null) {
+            currentFilterConfig.minStock = parseInt(bestCloudData.filter_min_stock) || 0;
+          }
+          if (typeof bestCloudData.filter_max_stock !== 'undefined' && bestCloudData.filter_max_stock !== null) {
+            currentFilterConfig.maxStock = bestCloudData.filter_max_stock ? parseInt(bestCloudData.filter_max_stock) : null;
+          }
+          if (typeof bestCloudData.filter_min_total_value !== 'undefined' && bestCloudData.filter_min_total_value !== null) {
+            currentFilterConfig.minTotalValue = parseFloat(bestCloudData.filter_min_total_value) || 0;
+          }
+          if (bestCloudData.filter_deposits && Array.isArray(bestCloudData.filter_deposits)) {
+            currentFilterConfig.deposits = bestCloudData.filter_deposits;
+          }
+          if (typeof bestCloudData.filter_sort_by_price !== 'undefined' && bestCloudData.filter_sort_by_price !== null) {
+            currentFilterConfig.sortByPrice = bestCloudData.filter_sort_by_price;
+          }
+          if (typeof bestCloudData.filter_product_limit !== 'undefined' && bestCloudData.filter_product_limit !== null) {
+            currentFilterConfig.productLimit = parseInt(bestCloudData.filter_product_limit) || 0;
+          }
+          if (bestCloudData.filter_settings && typeof bestCloudData.filter_settings === 'object') {
+            const { valeryProducts: _v, readyProducts: _r, sentProducts: _s, ...generalSettings } = bestCloudData.filter_settings;
+            currentFilterConfig = { ...currentFilterConfig, ...generalSettings };
+          }
+          anyUpdated = true;
+        }
+      }
+
+      if (anyUpdated) {
+        localStorage.setItem(STORAGE_FILTER_KEY, JSON.stringify(currentFilterConfig));
+        console.log('[INV-FILTER] ☁️ Configuración cargada desde Supabase (Principal/Pro):', currentFilterConfig);
       }
     } catch (err) {
       console.warn('[INV-FILTER] Aviso cargando configuración:', err);
@@ -335,9 +354,22 @@
    * Guarda la configuración de filtros en Supabase y localmente
    */
   async function saveInventoryFilterConfig(newConfig) {
-    currentFilterConfig = { ...currentFilterConfig, ...newConfig };
+    const isFilterRuleUpdate = newConfig && (
+      'active' in newConfig || 'minPrice' in newConfig || 'maxPrice' in newConfig ||
+      'minStock' in newConfig || 'maxStock' in newConfig || 'minTotalValue' in newConfig ||
+      'sortByPrice' in newConfig || 'productLimit' in newConfig || 'deposits' in newConfig
+    );
+    currentFilterConfig = {
+      ...currentFilterConfig,
+      ...newConfig,
+      ...(isFilterRuleUpdate ? { filtersUpdatedAt: Date.now() } : {})
+    };
+    if (isFilterRuleUpdate) {
+      lastLocalMutationTime = Date.now();
+    }
     localStorage.setItem(STORAGE_FILTER_KEY, JSON.stringify(currentFilterConfig));
 
+    const nowIso = new Date().toISOString();
     const payload = {
       id: 1,
       filter_active: Boolean(currentFilterConfig.active),
@@ -349,7 +381,20 @@
       filter_sort_by_price: currentFilterConfig.sortByPrice || 'none',
       filter_product_limit: currentFilterConfig.productLimit || 0,
       filter_deposits: currentFilterConfig.deposits,
-      filter_settings: currentFilterConfig
+      filter_settings: currentFilterConfig,
+      updated_at: nowIso
+    };
+
+    const corePayload = {
+      id: 1,
+      filter_active: Boolean(currentFilterConfig.active),
+      filter_min_price: currentFilterConfig.minPrice || 0,
+      filter_max_price: currentFilterConfig.maxPrice || null,
+      filter_min_stock: currentFilterConfig.minStock !== null ? currentFilterConfig.minStock : null,
+      filter_max_stock: currentFilterConfig.maxStock || null,
+      filter_deposits: currentFilterConfig.deposits,
+      filter_settings: currentFilterConfig,
+      updated_at: nowIso
     };
 
     let cloudSaved = false;
@@ -367,11 +412,18 @@
           console.log('[INV-FILTER] ✅ Guardado en servidor Supabase');
         } else {
           lastError = error;
-          console.warn('[INV-FILTER] Upsert directo falló en un servidor, intentando filter_settings:', error);
-          const { error: err2 } = await client
+          console.warn('[INV-FILTER] Upsert completo falló, intentando columnas base + filter_settings:', error);
+          const { error: errCore } = await client
             .from('inventory_config')
-            .upsert({ id: 1, filter_settings: currentFilterConfig }, { onConflict: 'id' });
-          if (!err2) cloudSaved = true;
+            .upsert(corePayload, { onConflict: 'id' });
+          if (!errCore) {
+            cloudSaved = true;
+          } else {
+            const { error: err2 } = await client
+              .from('inventory_config')
+              .upsert({ id: 1, filter_settings: currentFilterConfig }, { onConflict: 'id' });
+            if (!err2) cloudSaved = true;
+          }
         }
       } catch (err) {
         lastError = err;
@@ -1602,7 +1654,10 @@
         modal.remove();
 
         if (window.renderDepartments) window.renderDepartments();
-        if (window.filterByDepartment && window.currentDepartment) {
+        if (window.currentDepartment && String(window.currentDepartment).startsWith('inv_')) {
+          renderInventoryViews();
+          updateInventoryHeaderCounters();
+        } else if (window.filterByDepartment && window.currentDepartment) {
           window.filterByDepartment(window.currentDepartment);
         }
       } else {
@@ -3556,20 +3611,34 @@
       try {
         trySyncOfflineSessions().catch(() => {});
 
+        const getFilterSnapshot = (cfg) => JSON.stringify({
+          active: cfg.active,
+          minPrice: cfg.minPrice,
+          maxPrice: cfg.maxPrice,
+          minStock: cfg.minStock,
+          maxStock: cfg.maxStock,
+          minTotalValue: cfg.minTotalValue,
+          sortByPrice: cfg.sortByPrice,
+          productLimit: cfg.productLimit,
+          deposits: cfg.deposits
+        });
+
+        const prevFilters = getFilterSnapshot(currentFilterConfig);
         const prevV = JSON.stringify(currentFilterConfig.valeryProducts || {});
         const prevR = JSON.stringify(currentFilterConfig.readyProducts || {});
         const prevS = JSON.stringify(currentFilterConfig.sentProducts || {});
         
         await withTimeout(loadInventoryFilterConfig(), 5000);
 
+        const newFilters = getFilterSnapshot(currentFilterConfig);
         const newV = JSON.stringify(currentFilterConfig.valeryProducts || {});
         const newR = JSON.stringify(currentFilterConfig.readyProducts || {});
         const newS = JSON.stringify(currentFilterConfig.sentProducts || {});
 
-        if (prevV !== newV || prevR !== newR || prevS !== newS) {
+        if (prevFilters !== newFilters || prevV !== newV || prevR !== newR || prevS !== newS) {
           console.log('[INV-SYNC] 🔄 Sincronización en segundo plano: actualización recibida');
           updateInventoryHeaderCounters();
-          if (window.currentUserRole === 'inventario') {
+          if (window.currentUserRole === 'inventario' || (window.currentDepartment && String(window.currentDepartment).startsWith('inv_'))) {
             renderInventoryViews();
             if (window.renderDepartments) window.renderDepartments();
           }
