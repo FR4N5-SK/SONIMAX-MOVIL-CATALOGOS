@@ -212,6 +212,8 @@
   // GESTIÓN DE CONFIGURACIÓN DE FILTROS (ADMIN)
   // ============================================================
 
+  const FILTER_COLUMNS_SELECT = 'id, updated_at, filter_active, filter_min_price, filter_max_price, filter_min_stock, filter_max_stock, filter_min_total_value, filter_sort_by_price, filter_product_limit, filter_deposits';
+
   /**
    * Carga la configuración de filtros desde Supabase Pro (fuente principal) o localStorage
    */
@@ -229,36 +231,73 @@
         }
       }
 
-      // 2. Cargar desde Supabase Pro (Plan Pro - tuqwzrsgczhgmfnfmryw) primero, o respaldo si es necesario
-      const clients = getActiveSupabaseClients();
-      let bestFilterTs = 0;
-      let bestCloudData = null;
+      // 2. Consulta ligera (~250 bytes) a Supabase Pro para obtener las reglas de filtro al instante
+      const proClient = getSupabaseProClient();
       let anyUpdated = false;
 
-      for (const client of clients) {
+      if (proClient) {
         try {
-          const { data, error } = await client
+          const { data: filterRow, error: filterErr } = await proClient
             .from('inventory_config')
-            .select('*')
+            .select(FILTER_COLUMNS_SELECT)
             .eq('id', 1)
             .maybeSingle();
 
-          if (!error && data) {
-            const hasInventoryFilters = typeof data.filter_active !== 'undefined'
-              || (data.filter_settings && typeof data.filter_settings === 'object' && 'active' in data.filter_settings);
-            const cloudFilterTs = Number((data.filter_settings && data.filter_settings.filtersUpdatedAt) || 0)
-              || (data.updated_at ? new Date(data.updated_at).getTime() : 0);
+          if (!filterErr && filterRow) {
+            const localFilterTs = Number(currentFilterConfig.filtersUpdatedAt || 0);
+            const cloudTs = filterRow.updated_at ? new Date(filterRow.updated_at).getTime() : 0;
+            const recentlyMutatedLocally = lastLocalMutationTime > 0 && (Date.now() - lastLocalMutationTime < 15000);
 
-            // Elegir la configuración de filtros más reciente entre servidores que SÍ tengan columnas de filtros (ej. Supabase Pro)
-            if (hasInventoryFilters && (!bestCloudData || cloudFilterTs >= bestFilterTs)) {
-              bestFilterTs = cloudFilterTs;
-              bestCloudData = data;
+            if (!recentlyMutatedLocally || localFilterTs === 0 || cloudTs >= localFilterTs) {
+              if (typeof filterRow.filter_active !== 'undefined' && filterRow.filter_active !== null) {
+                currentFilterConfig.active = Boolean(filterRow.filter_active);
+              }
+              if (typeof filterRow.filter_min_price !== 'undefined' && filterRow.filter_min_price !== null) {
+                currentFilterConfig.minPrice = parseFloat(filterRow.filter_min_price) || 0;
+              }
+              if (typeof filterRow.filter_max_price !== 'undefined') {
+                currentFilterConfig.maxPrice = filterRow.filter_max_price ? parseFloat(filterRow.filter_max_price) : null;
+              }
+              if (typeof filterRow.filter_min_stock !== 'undefined' && filterRow.filter_min_stock !== null) {
+                currentFilterConfig.minStock = parseInt(filterRow.filter_min_stock) || 0;
+              }
+              if (typeof filterRow.filter_max_stock !== 'undefined') {
+                currentFilterConfig.maxStock = filterRow.filter_max_stock ? parseInt(filterRow.filter_max_stock) : null;
+              }
+              if (typeof filterRow.filter_min_total_value !== 'undefined' && filterRow.filter_min_total_value !== null) {
+                currentFilterConfig.minTotalValue = parseFloat(filterRow.filter_min_total_value) || 0;
+              }
+              if (filterRow.filter_deposits && Array.isArray(filterRow.filter_deposits)) {
+                currentFilterConfig.deposits = filterRow.filter_deposits;
+              }
+              if (typeof filterRow.filter_sort_by_price !== 'undefined' && filterRow.filter_sort_by_price !== null) {
+                currentFilterConfig.sortByPrice = filterRow.filter_sort_by_price;
+              }
+              if (typeof filterRow.filter_product_limit !== 'undefined' && filterRow.filter_product_limit !== null) {
+                currentFilterConfig.productLimit = parseInt(filterRow.filter_product_limit) || 0;
+              }
+              anyUpdated = true;
             }
+          }
+        } catch (fastErr) {
+          console.warn('[INV-FILTER] Aviso cargando columnas de filtro desde Supabase Pro:', fastErr);
+        }
 
-            if (data.filter_settings && typeof data.filter_settings === 'object') {
-              const { valeryProducts: cValery, readyProducts: cReady, sentProducts: cSent } = data.filter_settings;
+        // 3. Cargar listas de conteo (ready/valery/sent) desde filter_settings solo si es rol inventario o si no están cargadas
+        const needsCountLists = window.currentUserRole === 'inventario'
+          || (window.currentDepartment && String(window.currentDepartment).startsWith('inv_'));
 
-              // Sincronizar listas globales de Valery de forma inteligente por fecha/timestamp
+        if (needsCountLists) {
+          try {
+            const { data: settingsRow, error: settingsErr } = await proClient
+              .from('inventory_config')
+              .select('filter_settings')
+              .eq('id', 1)
+              .maybeSingle();
+
+            if (!settingsErr && settingsRow && settingsRow.filter_settings && typeof settingsRow.filter_settings === 'object') {
+              const { valeryProducts: cValery, readyProducts: cReady, sentProducts: cSent } = settingsRow.filter_settings;
+
               if (cValery && typeof cValery === 'object') {
                 if (!currentFilterConfig.valeryProducts) currentFilterConfig.valeryProducts = {};
                 for (const [dep, cloudVList] of Object.entries(cValery)) {
@@ -278,7 +317,6 @@
                 anyUpdated = true;
               }
 
-              // Sincronizar listas globales de Listos de forma inteligente por fecha/timestamp
               if (cReady && typeof cReady === 'object') {
                 if (!currentFilterConfig.readyProducts) currentFilterConfig.readyProducts = {};
                 for (const [dep, cloudRList] of Object.entries(cReady)) {
@@ -298,7 +336,6 @@
                 anyUpdated = true;
               }
 
-              // Sincronizar listas globales de Ya Enviados de forma acumulativa
               if (cSent && typeof cSent === 'object') {
                 if (!currentFilterConfig.sentProducts) currentFilterConfig.sentProducts = {};
                 for (const [dep, cloudSList] of Object.entries(cSent)) {
@@ -318,57 +355,9 @@
                 anyUpdated = true;
               }
             }
-
-            // Si ya encontramos la configuración completa en Supabase Pro, no hace falta esperar otro servidor
-            if (hasInventoryFilters && client === window.supabaseOldClient) {
-              break;
-            }
+          } catch (listErr) {
+            console.warn('[INV-FILTER] Aviso cargando listas de conteo:', listErr);
           }
-        } catch (clientErr) {
-          console.warn('[INV-FILTER] Aviso probando cliente Supabase:', clientErr);
-        }
-      }
-
-      if (bestCloudData) {
-        const localFilterTs = Number(currentFilterConfig.filtersUpdatedAt || 0);
-        const cloudFilterTs = Number((bestCloudData.filter_settings && bestCloudData.filter_settings.filtersUpdatedAt) || 0)
-          || (bestCloudData.updated_at ? new Date(bestCloudData.updated_at).getTime() : 0);
-        const recentlyMutatedLocally = lastLocalMutationTime > 0 && (Date.now() - lastLocalMutationTime < 15000);
-
-        // En carga inicial o si la nube es más reciente/igual, Supabase Pro es la fuente de verdad
-        if (!recentlyMutatedLocally || localFilterTs === 0 || cloudFilterTs >= localFilterTs) {
-          if (bestCloudData.filter_settings && typeof bestCloudData.filter_settings === 'object') {
-            const { valeryProducts: _v, readyProducts: _r, sentProducts: _s, ...generalSettings } = bestCloudData.filter_settings;
-            currentFilterConfig = { ...currentFilterConfig, ...generalSettings };
-          }
-          if (typeof bestCloudData.filter_active !== 'undefined' && bestCloudData.filter_active !== null) {
-            currentFilterConfig.active = Boolean(bestCloudData.filter_active);
-          }
-          if (typeof bestCloudData.filter_min_price !== 'undefined' && bestCloudData.filter_min_price !== null) {
-            currentFilterConfig.minPrice = parseFloat(bestCloudData.filter_min_price) || 0;
-          }
-          if (typeof bestCloudData.filter_max_price !== 'undefined' && bestCloudData.filter_max_price !== null) {
-            currentFilterConfig.maxPrice = bestCloudData.filter_max_price ? parseFloat(bestCloudData.filter_max_price) : null;
-          }
-          if (typeof bestCloudData.filter_min_stock !== 'undefined' && bestCloudData.filter_min_stock !== null) {
-            currentFilterConfig.minStock = parseInt(bestCloudData.filter_min_stock) || 0;
-          }
-          if (typeof bestCloudData.filter_max_stock !== 'undefined' && bestCloudData.filter_max_stock !== null) {
-            currentFilterConfig.maxStock = bestCloudData.filter_max_stock ? parseInt(bestCloudData.filter_max_stock) : null;
-          }
-          if (typeof bestCloudData.filter_min_total_value !== 'undefined' && bestCloudData.filter_min_total_value !== null) {
-            currentFilterConfig.minTotalValue = parseFloat(bestCloudData.filter_min_total_value) || 0;
-          }
-          if (bestCloudData.filter_deposits && Array.isArray(bestCloudData.filter_deposits)) {
-            currentFilterConfig.deposits = bestCloudData.filter_deposits;
-          }
-          if (typeof bestCloudData.filter_sort_by_price !== 'undefined' && bestCloudData.filter_sort_by_price !== null) {
-            currentFilterConfig.sortByPrice = bestCloudData.filter_sort_by_price;
-          }
-          if (typeof bestCloudData.filter_product_limit !== 'undefined' && bestCloudData.filter_product_limit !== null) {
-            currentFilterConfig.productLimit = parseInt(bestCloudData.filter_product_limit) || 0;
-          }
-          anyUpdated = true;
         }
       }
 
@@ -408,115 +397,78 @@
 
     let cloudSaved = false;
     let lastError = null;
+    const nowIso = new Date().toISOString();
 
     try {
-      // Leer estado actual de Supabase Pro para no sobreescribir conteos (si es Admin) ni filtros (si es Inventario)
-      let cloudRow = null;
-      try {
-        const { data } = await withTimeout(
-          proClient.from('inventory_config').select('*').eq('id', 1).maybeSingle(),
-          6000
-        );
-        if (data) cloudRow = data;
-      } catch (readErr) {
-        console.warn('[INV-FILTER] No se pudo pre-leer inventory_config de Supabase Pro:', readErr);
-      }
-
-      if (!isFilterRuleUpdate && !cloudRow) {
-        return { success: true, cloudSaved: false, error: 'No se pudo verificar los filtros actuales en Supabase Pro antes de sincronizar conteos' };
-      }
-
-      const cloudSettings = (cloudRow && cloudRow.filter_settings && typeof cloudRow.filter_settings === 'object')
-        ? cloudRow.filter_settings
-        : {};
-
-      let effectiveConfig;
       if (isFilterRuleUpdate) {
-        // Admin actualiza reglas de filtro, preservando listas de conteo más recientes de la nube si existen
-        effectiveConfig = {
-          ...cloudSettings,
-          ...currentFilterConfig,
-          valeryProducts: currentFilterConfig.valeryProducts && Object.keys(currentFilterConfig.valeryProducts).length > 0
-            ? currentFilterConfig.valeryProducts
-            : (cloudSettings.valeryProducts || {}),
-          readyProducts: currentFilterConfig.readyProducts && Object.keys(currentFilterConfig.readyProducts).length > 0
-            ? currentFilterConfig.readyProducts
-            : (cloudSettings.readyProducts || {}),
-          sentProducts: currentFilterConfig.sentProducts && Object.keys(currentFilterConfig.sentProducts).length > 0
-            ? currentFilterConfig.sentProducts
-            : (cloudSettings.sentProducts || {})
-        };
-      } else {
-        // Inventario sincroniza conteos (ready/valery/sent), preservando intactos los filtros de Admin en Supabase Pro
-        effectiveConfig = {
-          ...currentFilterConfig,
-          ...cloudSettings,
-          ...(cloudRow && typeof cloudRow.filter_active !== 'undefined' && cloudRow.filter_active !== null ? { active: Boolean(cloudRow.filter_active) } : {}),
-          ...(cloudRow && typeof cloudRow.filter_min_price !== 'undefined' && cloudRow.filter_min_price !== null ? { minPrice: parseFloat(cloudRow.filter_min_price) || 0 } : {}),
-          ...(cloudRow && typeof cloudRow.filter_max_price !== 'undefined' ? { maxPrice: cloudRow.filter_max_price ? parseFloat(cloudRow.filter_max_price) : null } : {}),
-          ...(cloudRow && typeof cloudRow.filter_min_stock !== 'undefined' && cloudRow.filter_min_stock !== null ? { minStock: parseInt(cloudRow.filter_min_stock) || 0 } : {}),
-          ...(cloudRow && typeof cloudRow.filter_max_stock !== 'undefined' ? { maxStock: cloudRow.filter_max_stock ? parseInt(cloudRow.filter_max_stock) : null } : {}),
-          ...(cloudRow && typeof cloudRow.filter_min_total_value !== 'undefined' && cloudRow.filter_min_total_value !== null ? { minTotalValue: parseFloat(cloudRow.filter_min_total_value) || 0 } : {}),
-          ...(cloudRow && cloudRow.filter_sort_by_price ? { sortByPrice: cloudRow.filter_sort_by_price } : {}),
-          ...(cloudRow && typeof cloudRow.filter_product_limit !== 'undefined' && cloudRow.filter_product_limit !== null ? { productLimit: parseInt(cloudRow.filter_product_limit) || 0 } : {}),
-          ...(cloudRow && Array.isArray(cloudRow.filter_deposits) ? { deposits: cloudRow.filter_deposits } : {}),
-          valeryProducts: currentFilterConfig.valeryProducts,
-          readyProducts: currentFilterConfig.readyProducts,
-          sentProducts: currentFilterConfig.sentProducts
-        };
-        currentFilterConfig = { ...currentFilterConfig, ...effectiveConfig };
-        saveFilterConfigLocalBackup(currentFilterConfig);
-      }
-
-      const nowIso = new Date().toISOString();
-      const payload = {
-        id: 1,
-        filter_active: Boolean(effectiveConfig.active),
-        filter_min_price: effectiveConfig.minPrice || 0,
-        filter_max_price: effectiveConfig.maxPrice || null,
-        filter_min_stock: effectiveConfig.minStock !== null && effectiveConfig.minStock !== undefined ? effectiveConfig.minStock : null,
-        filter_max_stock: effectiveConfig.maxStock || null,
-        filter_min_total_value: effectiveConfig.minTotalValue || 0,
-        filter_sort_by_price: effectiveConfig.sortByPrice || 'none',
-        filter_product_limit: effectiveConfig.productLimit || 0,
-        filter_deposits: effectiveConfig.deposits,
-        filter_settings: effectiveConfig,
-        updated_at: nowIso
-      };
-
-      const { error } = await proClient
-        .from('inventory_config')
-        .upsert(payload, { onConflict: 'id' });
-
-      if (!error) {
-        cloudSaved = true;
-        console.log('[INV-FILTER] ✅ Guardado en Supabase Pro');
-      } else {
-        lastError = error;
-        console.warn('[INV-FILTER] Upsert completo en Supabase Pro falló, intentando columnas base:', error);
-        const corePayload = {
-          id: 1,
-          filter_active: Boolean(effectiveConfig.active),
-          filter_min_price: effectiveConfig.minPrice || 0,
-          filter_max_price: effectiveConfig.maxPrice || null,
-          filter_min_stock: effectiveConfig.minStock !== null && effectiveConfig.minStock !== undefined ? effectiveConfig.minStock : null,
-          filter_max_stock: effectiveConfig.maxStock || null,
-          filter_deposits: effectiveConfig.deposits,
-          filter_settings: effectiveConfig,
+        // Admin actualiza SOLO las columnas de filtro (~250 bytes, instantáneo, sin tocar conteos)
+        const filterOnlyPayload = {
+          filter_active: Boolean(currentFilterConfig.active),
+          filter_min_price: currentFilterConfig.minPrice || 0,
+          filter_max_price: currentFilterConfig.maxPrice || null,
+          filter_min_stock: currentFilterConfig.minStock !== null && currentFilterConfig.minStock !== undefined ? currentFilterConfig.minStock : null,
+          filter_max_stock: currentFilterConfig.maxStock || null,
+          filter_min_total_value: currentFilterConfig.minTotalValue || 0,
+          filter_sort_by_price: currentFilterConfig.sortByPrice || 'none',
+          filter_product_limit: currentFilterConfig.productLimit || 0,
+          filter_deposits: currentFilterConfig.deposits,
           updated_at: nowIso
         };
-        const { error: errCore } = await proClient
+
+        const { data: updatedRows, error } = await proClient
           .from('inventory_config')
-          .upsert(corePayload, { onConflict: 'id' });
-        if (!errCore) {
+          .update(filterOnlyPayload)
+          .eq('id', 1)
+          .select('id');
+
+        if (!error && updatedRows && updatedRows.length > 0) {
           cloudSaved = true;
+          console.log('[INV-FILTER] ✅ Filtros guardados en Supabase Pro');
         } else {
-          lastError = errCore;
-          const { error: err2 } = await proClient
+          if (error) lastError = error;
+          // Si la fila id=1 no existiera todavía, hacer upsert
+          const { error: upsertErr } = await proClient
             .from('inventory_config')
-            .upsert({ id: 1, filter_settings: effectiveConfig, updated_at: nowIso }, { onConflict: 'id' });
-          if (!err2) cloudSaved = true;
-          else lastError = err2;
+            .upsert({ id: 1, ...filterOnlyPayload }, { onConflict: 'id' });
+          if (!upsertErr) {
+            cloudSaved = true;
+            console.log('[INV-FILTER] ✅ Filtros creados/guardados en Supabase Pro');
+          } else {
+            lastError = upsertErr;
+          }
+        }
+      } else {
+        // Inventario sincroniza SOLO listas de conteo en filter_settings sin tocar las columnas filter_*
+        let cloudSettings = {};
+        try {
+          const { data: settingsRow } = await withTimeout(
+            proClient.from('inventory_config').select('filter_settings').eq('id', 1).maybeSingle(),
+            8000
+          );
+          if (settingsRow && settingsRow.filter_settings && typeof settingsRow.filter_settings === 'object') {
+            cloudSettings = settingsRow.filter_settings;
+          }
+        } catch (readErr) {
+          return { success: true, cloudSaved: false, error: 'No se pudo leer filter_settings de Supabase Pro' };
+        }
+
+        const updatedSettings = {
+          ...cloudSettings,
+          valeryProducts: currentFilterConfig.valeryProducts || cloudSettings.valeryProducts || {},
+          readyProducts: currentFilterConfig.readyProducts || cloudSettings.readyProducts || {},
+          sentProducts: currentFilterConfig.sentProducts || cloudSettings.sentProducts || {}
+        };
+
+        const { error: listUpdateErr } = await proClient
+          .from('inventory_config')
+          .update({ filter_settings: updatedSettings, updated_at: nowIso })
+          .eq('id', 1);
+
+        if (!listUpdateErr) {
+          cloudSaved = true;
+          console.log('[INV-FILTER] ✅ Conteos sincronizados en Supabase Pro');
+        } else {
+          lastError = listUpdateErr;
         }
       }
     } catch (err) {
@@ -524,7 +476,6 @@
     }
 
     if (cloudSaved) {
-      console.log('[INV-FILTER] ✅ Configuración guardada y sincronizada en Supabase Pro con éxito');
       return { success: true, cloudSaved: true };
     } else {
       console.warn('[INV-FILTER] Error guardando en Supabase Pro:', lastError);
@@ -2927,14 +2878,28 @@
   // ADMIN: PANEL DE AUDITORÍA Y HISTORIAL DE CONTEOS
   // ============================================================
 
-  // Auto-recupera pedidos guardados localmente que no hayan subido a Supabase
+  // Auto-recupera pedidos guardados localmente que no hayan subido a Supabase Pro
   async function syncLocalSessionsToCloud(localSessions, cloudSessions, clients) {
-    if (!localSessions || localSessions.length === 0 || !clients || clients.length === 0) return;
+    if (!localSessions || localSessions.length === 0) return;
+    const proClient = getSupabaseProClient();
+    if (!proClient) return;
+
     const cloudFolios = new Set((cloudSessions || []).map(s => s.folio));
+    if (cloudFolios.size === 0) {
+      try {
+        const { data } = await proClient.from('inventory_count_sessions').select('folio');
+        if (Array.isArray(data)) {
+          data.forEach(r => { if (r && r.folio) cloudFolios.add(r.folio); });
+        }
+      } catch (e) {
+        return;
+      }
+    }
+
     const missingInCloud = localSessions.filter(s => s && s.folio && !cloudFolios.has(s.folio));
 
     if (missingInCloud.length > 0) {
-      console.log('[INV-RECOVER] 🔄 Auto-recuperando ' + missingInCloud.length + ' pedido(s) pendientes hacia Supabase...');
+      console.log('[INV-RECOVER] 🔄 Auto-recuperando ' + missingInCloud.length + ' pedido(s) pendientes hacia Supabase Pro...');
       for (const s of missingInCloud) {
         const payload = {
           folio: s.folio,
@@ -2952,14 +2917,14 @@
           fecha: s.fecha || getLocalDateStr(s.created_at || new Date()),
           hora: s.hora || ''
         };
-        for (const client of clients) {
-          try {
-            const { error } = await client.from('inventory_count_sessions').insert([payload]);
-            if (!error) {
-              console.log('[INV-RECOVER] ✅ Pedido recuperado exitosamente en Supabase: ' + s.folio);
-            }
-          } catch (e) {}
-        }
+        try {
+          const { error } = await proClient
+            .from('inventory_count_sessions')
+            .upsert([payload], { onConflict: 'folio', ignoreDuplicates: true });
+          if (!error) {
+            console.log('[INV-RECOVER] ✅ Pedido recuperado exitosamente en Supabase Pro: ' + s.folio);
+          }
+        } catch (e) {}
       }
     }
   }
